@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "run_id": "46108372494",
-  "generated_at": "2026-11-28T04:37:40.625Z",
+  "run_id": "46221016129",
+  "generated_at": "2026-11-29T03:35:30.995Z",
   "signals": [
     {
       "ticker": "NVDA",
@@ -658,7 +658,7 @@
       "close_usd": "27.570000",
       "signal": "HOLD",
       "rsi": 50.5,
-      "deviation": 4.5598,
+      "deviation": 4.5597,
       "score": 2.572,
       "adx": 26.77,
       "ret_5d": -0.072
@@ -670,7 +670,7 @@
       "close_usd": "27.570000",
       "signal": "SELL",
       "rsi": 50.5,
-      "deviation": 4.5598,
+      "deviation": 4.5597,
       "score": 0.0,
       "adx": 26.77,
       "ret_5d": -0.072
@@ -682,7 +682,7 @@
       "close_usd": "27.570000",
       "signal": "HOLD",
       "rsi": 50.5,
-      "deviation": 4.5598,
+      "deviation": 4.5597,
       "score": -15.5,
       "adx": 26.77,
       "ret_5d": -0.072
@@ -910,7 +910,7 @@
       "close_usd": "81.620003",
       "signal": "HOLD",
       "rsi": 27.14,
-      "deviation": -30.4703,
+      "deviation": -30.4702,
       "score": -6.006,
       "adx": 37.26,
       "ret_5d": -0.0524
@@ -922,7 +922,7 @@
       "close_usd": "81.620003",
       "signal": "HOLD",
       "rsi": 27.14,
-      "deviation": -30.4703,
+      "deviation": -30.4702,
       "score": 5.5,
       "adx": 37.26,
       "ret_5d": -0.0524
@@ -934,7 +934,7 @@
       "close_usd": "81.620003",
       "signal": "HOLD",
       "rsi": 27.14,
-      "deviation": -30.4703,
+      "deviation": -30.4702,
       "score": 7.856,
       "adx": 37.26,
       "ret_5d": -0.0524

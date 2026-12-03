@@ -26,7 +26,6 @@ import argparse
 import pickle
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
@@ -34,11 +33,6 @@ import toml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-
-if "streamlit" not in sys.modules:
-    _mock_st = MagicMock()
-    _mock_st.cache_data = lambda func=None, **kwargs: func if func is not None else (lambda f: f)
-    sys.modules["streamlit"] = _mock_st
 
 from backtester import calculate_indicators_and_signals, resolve_ticker_class  # noqa: E402
 from data_loader import DataFetchError, fetch_ohlcv, us_eastern_today  # noqa: E402

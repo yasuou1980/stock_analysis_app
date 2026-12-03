@@ -21,20 +21,14 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
 import toml
 import yfinance as yf
 
-# --- Streamlit をモックして非 UI 環境で動作させる (batch_runner.py と同一手法) ---
-_mock_st = MagicMock()
-_mock_st.cache_data = lambda func=None, **kwargs: func if func is not None else (lambda f: f)
-sys.modules["streamlit"] = _mock_st
-
-from backtester import calculate_indicators_and_signals, resolve_ticker_class  # noqa: E402
-import swing  # noqa: E402
+from backtester import calculate_indicators_and_signals, resolve_ticker_class
+import swing
 
 SCRIPT_DIR = Path(__file__).parent
 STRATEGIES = ["押し目候補", "トレンドフォロー", "逆張り"]

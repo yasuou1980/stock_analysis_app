@@ -20,6 +20,7 @@
 import re
 import sys
 import logging
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -28,9 +29,13 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = Path(__file__).parent
+CONFIG_PATH = SCRIPT_DIR / "config.toml"
 RESULTS_DIR_DEFAULT = SCRIPT_DIR / "results"
 HISTORY_NAME = "signals_history.csv"
 REPORT_NAME = "performance_report.txt"
+
+TICKER_CLASS_PLAIN = "plain"
+TICKER_CLASS_INVERSE_LEV = "inverse_lev"
 
 # フォワードリターンの計測ホライズン (営業日)
 HORIZONS = (5, 10, 20)
@@ -192,31 +197,105 @@ def backfill_from_text(results_dir: Path = RESULTS_DIR_DEFAULT) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # フォワードリターン計測
 # ---------------------------------------------------------------------------
-# 併合・分割の判定閾値。3倍レバETFでも原資産が±133%動かない限り
-# 1日でこの倍率には達しないため、超えた場合は株式分割/併合と判断する。
+# 併合・分割の判定パラメータ。
+# 一般的な分割比率 (2, 3, 4, 5, 10, 20 およびその逆数) に対する相対誤差
+# |step / r - 1| が SPLIT_TOLERANCE 以内なら、その整数比 r へ丸めて過去側を補正し、
+# 分割当日の実際の日次変動成分 (残差) を温存する。
+# 候補外の比率でも SPLIT_RATIO 以上 (または 1/SPLIT_RATIO 以下) の極端な跳ねは
+# 最寄りの整数比に丸めて補正する。
+# 4年バックフィル・本番履歴の3倍レバETF急変 (SOXS -56.0% [step=0.4402],
+# SOXL +54.8% [step=1.5479], SOXS -40.9% [step=0.5905]) を実測検証し、
+# ±10% 許容幅で誤検出ゼロかつ実測の 1:10 併合 (SOXS step=9.888) を正確に捕捉する設計。
 SPLIT_RATIO = 4.0
+SPLIT_CANDIDATES = (2, 3, 4, 5, 10, 20)
+SPLIT_TOLERANCE = 0.10
 
 
-def adjust_for_splits(series: pd.Series, ratio: float = SPLIT_RATIO) -> pd.Series:
-    """未調整の株式分割/併合を検出し、価格系列を連続になるよう遡って補正する。
+def _detect_split_multiplier(
+    step: float,
+    candidates: tuple[int, ...] = SPLIT_CANDIDATES,
+    tolerance: float = SPLIT_TOLERANCE,
+    extreme_ratio: float = SPLIT_RATIO,
+) -> float:
+    """前日比 step から分割/併合の整数比倍率を推定する。該当しなければ 1.0。
 
-    yfinance の終値が併合を反映しないまま記録されると、その日をまたぐ
+    step / r - 1 は分割当日の実際の日次リターンに相当するため、
+    |step / r - 1| <= tolerance を満たす最も近い候補比 r を返す。
+    """
+    if not np.isfinite(step) or step <= 0:
+        return 1.0
+
+    best_r = None
+    best_err = float("inf")
+    for k in candidates:
+        for r in (float(k), 1.0 / k):
+            err = abs(step / r - 1.0)
+            if err <= tolerance and err < best_err:
+                best_err = err
+                best_r = r
+    if best_r is not None:
+        return best_r
+
+    if step >= extreme_ratio:
+        return float(max(2, round(step)))
+    if step <= 1.0 / extreme_ratio:
+        return 1.0 / float(max(2, round(1.0 / step)))
+    return 1.0
+
+
+def adjust_for_splits(
+    series: pd.Series,
+    ratio: float = SPLIT_RATIO,
+    candidates: tuple[int, ...] = SPLIT_CANDIDATES,
+    tolerance: float = SPLIT_TOLERANCE,
+) -> pd.Series:
+    """未調整の株式分割/併合を検出し、整数比で過去側を遡って補正する。
+
+    yfinance の終値が分割/併合を反映しないまま記録されると、その日をまたぐ
     フォワードリターンが桁違いの値になり平均値を壊す
     (実例: SOXS 2026-07-15 に +889% の跳ね。トレンドSELLの10日平均が
-     -1.5% → -21.3% と 14 倍に歪んだ)。中央値は影響を受けないため、
-     歪みは平均値にのみ現れる = 発見しにくいバグだった。
+     -1.5% → -21.3% と 14 倍に歪んだ)。
+
+    前日比 step そのものを過去側へ乗算すると分割当日の実リターンが 0% に潰れるため、
+    一般的な分割比率 (2, 3, 4, 5, 10, 20 およびその逆数) に近い極端なギャップを
+    整数比に丸めて過去側へ乗算し、分割当日の残差 (実変動) を残す。
     """
     s = series.dropna()
     if len(s) < 2:
         return series
 
-    step = s / s.shift(1)
-    is_split = (step >= ratio) | (step <= 1.0 / ratio)
-    if not is_split.any():
+    prev = s.shift(1)
+    step = s / prev
+    valid = (s > 0) & (prev > 0) & np.isfinite(step)
+
+    if candidates:
+        min_k = min(candidates)
+        upper_bound = min(min_k * (1.0 - tolerance), ratio)
+        lower_bound = max((1.0 / min_k) * (1.0 + tolerance), 1.0 / ratio)
+    else:
+        upper_bound = ratio
+        lower_bound = 1.0 / ratio
+
+    suspect = valid & ((step >= upper_bound) | (step <= lower_bound))
+    if not suspect.any():
         return series
 
-    # factor[j] = j より後に起きた全分割の倍率の積
-    factor = step.where(is_split, 1.0)[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
+    step_vals = step.to_numpy(dtype=float)
+    mult_vals = np.ones(len(s), dtype=float)
+    for pos in np.flatnonzero(suspect.to_numpy()):
+        mult_vals[pos] = _detect_split_multiplier(
+            float(step_vals[pos]),
+            candidates=candidates,
+            tolerance=tolerance,
+            extreme_ratio=ratio,
+        )
+
+    if np.all(mult_vals == 1.0):
+        return series
+
+    # factor[j] = j より後に起きた全分割の整数倍率の積
+    mult = pd.Series(mult_vals, index=s.index, dtype=float)
+    factor = mult[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
     return series.reindex(s.index).mul(factor).reindex(series.index)
 
 
@@ -231,12 +310,77 @@ def _price_panel(hist: pd.DataFrame) -> pd.DataFrame:
             .apply(adjust_for_splits))
 
 
-def compute_base_rates(hist: pd.DataFrame, horizons=HORIZONS) -> dict:
-    """「何もせず全銘柄を単純保有した場合」のフォワードリターン (ベースレート)。
+def _load_ticker_class_config(config_path: Path = CONFIG_PATH) -> dict[str, str]:
+    """config.toml の [ticker_classes] を {ticker: ticker_class} 辞書として読み込む。"""
+    if not config_path.exists():
+        return {}
+    try:
+        with config_path.open("rb") as f:
+            cfg = tomllib.load(f)
+    except Exception as e:
+        logger.warning(f"config.toml の読み込みに失敗しました ({config_path}): {e}")
+        return {}
+    mapping: dict[str, str] = {}
+    for cls, tickers in cfg.get("ticker_classes", {}).items():
+        for t in tickers:
+            mapping[str(t)] = str(cls)
+    return mapping
 
-    シグナルの勝率は、同期間に銘柄をランダムに持っていただけでも上がる
-    確率を上回って初めて意味を持つ。この関数はその比較対象を計算する。
-    戻り値: {horizon: {"n": 観測数, "up_rate": 上昇した割合(%), "avg_pct": 平均リターン(%)}}
+
+def _resolve_ticker_classes(
+    hist: pd.DataFrame,
+    tickers,
+    config_path: Path = CONFIG_PATH,
+) -> dict[str, str]:
+    """各銘柄の ticker_class を解決する。
+
+    hist 内の非欠損値を優先し、旧履歴等で NaN (または列なし) の銘柄は
+    config.toml の [ticker_classes] から補完する (未記載は plain)。
+    """
+    from_hist: dict[str, str] = {}
+    if "ticker_class" in hist.columns:
+        valid = hist[hist["ticker_class"].notna()].copy()
+        if not valid.empty:
+            valid["ticker_class"] = valid["ticker_class"].astype(str).str.strip()
+            valid = valid[valid["ticker_class"] != ""]
+            if not valid.empty:
+                if "signal_date" in valid.columns:
+                    valid = valid.sort_values("signal_date")
+                from_hist = valid.groupby("ticker")["ticker_class"].last().to_dict()
+
+    missing = [t for t in tickers if t not in from_hist]
+    cfg_map = _load_ticker_class_config(config_path) if missing else {}
+    return {
+        t: from_hist.get(t, cfg_map.get(t, TICKER_CLASS_PLAIN))
+        for t in tickers
+    }
+
+
+def _summarize_forward_returns(vals: pd.Series) -> dict | None:
+    vals = vals.dropna()
+    if vals.empty:
+        return None
+    return {
+        "n": len(vals),
+        "up_rate": 100.0 * (vals > 0).mean(),
+        "avg_pct": 100.0 * vals.mean(),
+    }
+
+
+def compute_base_rates(hist: pd.DataFrame, horizons=HORIZONS) -> dict:
+    """「何もせず単純保有した場合」のフォワードリターン (ベースレート)。
+
+    シグナルの勝率は、同期間に発火対象ユニバースを単純保有していただけの場合を
+    上回って初めて意味を持つ。全体に加えて、BUY許可群 (ticker_class != 'inverse_lev')
+    および SELL許可群 (ticker_class == 'inverse_lev') それぞれの単純保有リターンを返す。
+    旧履歴で ticker_class が NaN の行は config.toml の [ticker_classes] から解決する。
+
+    戻り値:
+        {horizon: {
+            "n": 全体観測数, "up_rate": 全体上昇率(%), "avg_pct": 全体平均リターン(%),
+            "buy":  {"n": ..., "up_rate": ..., "avg_pct": ...},  # BUY許可群 (存在時)
+            "sell": {"n": ..., "up_rate": ..., "avg_pct": ...},  # SELL許可群 (存在時)
+        }}
     """
     if hist.empty:
         return {}
@@ -244,18 +388,26 @@ def compute_base_rates(hist: pd.DataFrame, horizons=HORIZONS) -> dict:
     hist = hist.copy()
     hist["signal_date"] = pd.to_datetime(hist["signal_date"])
     panel = _price_panel(hist)
+    class_map = _resolve_ticker_classes(hist, panel.columns)
+    buy_tickers = [t for t in panel.columns if class_map[t] != TICKER_CLASS_INVERSE_LEV]
+    sell_tickers = [t for t in panel.columns if class_map[t] == TICKER_CLASS_INVERSE_LEV]
 
     rates = {}
     for n in horizons:
         fwd = panel.shift(-n) / panel - 1
-        vals = fwd.stack().dropna()
-        if vals.empty:
+        overall = _summarize_forward_returns(fwd.stack())
+        if overall is None:
             continue
-        rates[n] = {
-            "n": len(vals),
-            "up_rate": 100.0 * (vals > 0).mean(),
-            "avg_pct": 100.0 * vals.mean(),
-        }
+        entry = dict(overall)
+        if buy_tickers:
+            buy_base = _summarize_forward_returns(fwd[buy_tickers].stack())
+            if buy_base is not None:
+                entry["buy"] = buy_base
+        if sell_tickers:
+            sell_base = _summarize_forward_returns(fwd[sell_tickers].stack())
+            if sell_base is not None:
+                entry["sell"] = sell_base
+        rates[n] = entry
     return rates
 
 
@@ -327,8 +479,10 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
     """戦略×シグナル×ホライズンごとの 件数 / 勝率 / 平均 / 中央値。
 
     base_rates (compute_base_rates の戻り値) を渡すと、同期間に何もせず
-    保有しただけの場合との差分 (エッジ) を追加で計算する。SELL は fwd_{n}d が
-    符号反転済み (下落が「勝ち」) のため、比較対象のベースレートも反転させる。
+    保有しただけの場合との差分 (エッジ) を追加で計算する。
+    BUY は BUY許可群 ("buy")、SELL は SELL許可群 ("sell") のベースレートを優先し、
+    該当群のデータが無い場合は全体ベースにフォールバックする。
+    SELL は fwd_{n}d が符号反転済み (下落が「勝ち」) のため、比較対象のベースレートも反転させる。
     """
     if onsets.empty:
         return pd.DataFrame()
@@ -341,10 +495,12 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
             win_rate = 100.0 * (vals > 0).mean()
             avg_pct = 100.0 * vals.mean()
 
-            base = base_rates.get(n) if base_rates else None
-            if base is None:
+            horizon_base = base_rates.get(n) if base_rates else None
+            if horizon_base is None:
                 base_win_rate = base_avg_pct = edge_win_rate = edge_avg_pct = np.nan
             else:
+                group_key = "sell" if signal == "SELL" else "buy"
+                base = horizon_base.get(group_key) or horizon_base
                 if signal == "SELL":
                     base_win_rate = 100.0 - base["up_rate"]
                     base_avg_pct = -base["avg_pct"]
@@ -431,7 +587,7 @@ def write_report(results_dir: Path = RESULTS_DIR_DEFAULT, recent_days: int = 30)
     lines.append("")
     lines.append("※ SELL の勝率は「シグナル後に価格が下落した割合」")
     lines.append("※ 直近のシグナルはホライズン分の将来データが揃うまで集計対象外")
-    lines.append("※ ベース = 同期間・全銘柄の単純保有。エッジ(勝率差/平均差)がプラスで初めて価値がある")
+    lines.append("※ ベース = 同期間の単純保有 (BUY=非インバース群 / SELL=インバース群、該当なし時は全銘柄)。エッジ(勝率差/平均差)がプラスで初めて価値がある")
 
     if summary.empty:
         lines.append("\n(集計可能な新規シグナルがまだありません)")

@@ -319,3 +319,200 @@ def test_backfill_applies_ticker_class_gates():
     assert not (inverse["signal"] == "BUY").any()
     # ゲートに止められた BUY は raw_signal に残る (シャドー計測)
     assert (inverse["raw_signal"] == "BUY").any()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: クラス別ベースレート & 分割補正の精度改善
+# ---------------------------------------------------------------------------
+def test_group_base_rates_and_edge_in_bull_market_with_inverse_decay():
+    """上昇相場で inverse ETF が減価しても、BUY/SELL のエッジは群別ベースで正しく計算される"""
+    dates = pd.bdate_range("2026-01-01", periods=25)
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        # plain & long_lev は毎日上昇 (+2%/日, +4%/日)
+        rows.append({
+            "signal_date": ds, "ticker": "PLAIN1", "strategy": "トレンドフォロー",
+            "signal": "BUY" if i == 0 else "HOLD",
+            "close": 100.0 * (1.02 ** i), "rsi": 60.0, "deviation": 2.0,
+            "score": np.nan, "adx": np.nan, "ret_5d": np.nan,
+            "ticker_class": "plain", "raw_signal": np.nan,
+        })
+        rows.append({
+            "signal_date": ds, "ticker": "LEV1", "strategy": "トレンドフォロー",
+            "signal": "HOLD",
+            "close": 100.0 * (1.04 ** i), "rsi": 65.0, "deviation": 4.0,
+            "score": np.nan, "adx": np.nan, "ret_5d": np.nan,
+            "ticker_class": "long_lev", "raw_signal": np.nan,
+        })
+        # inverse_lev は構造的減価で毎日下落 (-4%/日)
+        rows.append({
+            "signal_date": ds, "ticker": "INV1", "strategy": "トレンドフォロー",
+            "signal": "SELL" if i == 0 else "HOLD",
+            "close": 100.0 * (0.96 ** i), "rsi": 35.0, "deviation": -4.0,
+            "score": np.nan, "adx": np.nan, "ret_5d": np.nan,
+            "ticker_class": "inverse_lev", "raw_signal": np.nan,
+        })
+
+    hist = pd.DataFrame(rows)
+    rates = signal_tracker.compute_base_rates(hist, horizons=(10,))
+
+    # 既存キー (全体ベース) は後方互換で維持される
+    assert 10 in rates
+    assert rates[10]["n"] == rates[10]["buy"]["n"] + rates[10]["sell"]["n"]
+    assert np.isclose(rates[10]["up_rate"], 100.0 * (2 / 3))  # 3銘柄中2銘柄が上昇
+    # BUY許可群 (plain + long_lev) は上昇率 100%、SELL許可群 (inverse_lev) は上昇率 0%
+    assert rates[10]["buy"]["up_rate"] == 100.0
+    assert rates[10]["buy"]["avg_pct"] > 0
+    assert rates[10]["sell"]["up_rate"] == 0.0
+    assert rates[10]["sell"]["avg_pct"] < 0
+
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(10,))
+    summary = signal_tracker.summarize(onsets, horizons=(10,), base_rates=rates)
+
+    buy_row = summary[summary["signal"] == "BUY"].iloc[0]
+    sell_row = summary[summary["signal"] == "SELL"].iloc[0]
+
+    # BUY は BUY許可群 (上昇率 100%) がベースになるため、全勝でもエッジは 0pt (全体ベース 66.7% で水増しされない)
+    assert buy_row["base_win_rate"] == 100.0
+    assert np.isclose(buy_row["base_avg_pct"], rates[10]["buy"]["avg_pct"])
+    assert np.isclose(buy_row["edge_win_rate"], 0.0)
+
+    # SELL は SELL許可群 (上昇率 0% → 反転で下落率 100%) がベースになるため、減価だけの勝ちでエッジが水増しされない
+    assert sell_row["base_win_rate"] == 100.0
+    assert np.isclose(sell_row["base_avg_pct"], -rates[10]["sell"]["avg_pct"])
+    assert np.isclose(sell_row["edge_win_rate"], 0.0)
+    assert np.isclose(sell_row["edge_avg_pct"], 0.0)
+
+
+def test_compute_base_rates_resolves_nan_ticker_class_from_config():
+    """旧履歴の ticker_class=NaN 行は config.toml の [ticker_classes] から解決される (未記載は plain)"""
+    dates = pd.bdate_range("2026-05-01", periods=15)
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        # config.toml に未記載 → plain (BUY許可群)
+        rows.append({"signal_date": ds, "ticker": "NVDA", "close": 100.0 + i, "ticker_class": np.nan})
+        # config.toml [ticker_classes].long_lev → BUY許可群
+        rows.append({"signal_date": ds, "ticker": "SOXL", "close": 50.0 + i, "ticker_class": np.nan})
+        # config.toml [ticker_classes].inverse_lev → SELL許可群
+        rows.append({"signal_date": ds, "ticker": "SOXS", "close": 100.0 - i, "ticker_class": np.nan})
+
+    rates = signal_tracker.compute_base_rates(pd.DataFrame(rows), horizons=(5,))
+    assert rates[5]["buy"]["up_rate"] == 100.0
+    assert rates[5]["buy"]["n"] == 20   # 2銘柄 × 10観測
+    assert rates[5]["sell"]["up_rate"] == 0.0
+    assert rates[5]["sell"]["n"] == 10  # 1銘柄 × 10観測
+
+
+def test_summarize_falls_back_to_overall_when_group_base_missing():
+    """該当群のベースレートが無い場合は全体ベースへフォールバックする"""
+    dates = pd.bdate_range("2026-01-01", periods=15)
+    # inverse_lev を含まない履歴 (sell 群が存在しない)
+    hist = pd.DataFrame([
+        {"signal_date": d.strftime("%Y-%m-%d"), "ticker": "NVDA", "close": 100.0 + i, "ticker_class": "plain"}
+        for i, d in enumerate(dates)
+    ])
+    rates = signal_tracker.compute_base_rates(hist, horizons=(5,))
+    assert "buy" in rates[5]
+    assert "sell" not in rates[5]
+
+    sell_onsets = pd.DataFrame({
+        "strategy": ["トレンドフォロー"],
+        "signal": ["SELL"],
+        "fwd_5d": [0.05],
+    })
+    out = signal_tracker.summarize(sell_onsets, horizons=(5,), base_rates=rates)
+    r = out.iloc[0]
+    # sell 群が無いので全体ベース (up_rate=100%, avg_pct>0) を反転して使用
+    assert r["base_win_rate"] == 100.0 - rates[5]["up_rate"]
+    assert np.isclose(r["base_avg_pct"], -rates[5]["avg_pct"])
+
+
+def test_adjust_for_splits_handles_2x_3x_and_reverse_3x_preserving_daily_move():
+    """2分割・3分割・1対3併合を整数比で補正し、分割当日の実変動を 0% に潰さない"""
+    idx = pd.bdate_range("2026-01-01", periods=6)
+
+    # 2:1 分割 + 当日 +4% の実上昇 (100 → 52)
+    s_2to1 = pd.Series([100.0, 100.0, 100.0, 52.0, 52.0, 52.0], index=idx)
+    adj_2 = signal_tracker.adjust_for_splits(s_2to1)
+    assert np.isclose(adj_2.iloc[0], 50.0)
+    assert np.isclose(adj_2.iloc[-1], 52.0)
+    assert np.isclose(adj_2.pct_change().iloc[3], 0.04)  # 0% に潰れず +4% が残る
+
+    # 3:1 分割 + 当日 -3% の実下落 (90 → 29.1)
+    s_3to1 = pd.Series([90.0, 90.0, 90.0, 29.1, 29.1, 29.1], index=idx)
+    adj_3 = signal_tracker.adjust_for_splits(s_3to1)
+    assert np.isclose(adj_3.iloc[0], 30.0)
+    assert np.isclose(adj_3.iloc[-1], 29.1)
+    assert np.isclose(adj_3.pct_change().iloc[3], -0.03)
+
+    # 1:3 併合 + 当日 +5% の実上昇 (10 → 31.5)
+    s_1to3 = pd.Series([10.0, 10.0, 10.0, 31.5, 31.5, 31.5], index=idx)
+    adj_r3 = signal_tracker.adjust_for_splits(s_1to3)
+    assert np.isclose(adj_r3.iloc[0], 30.0)
+    assert np.isclose(adj_r3.iloc[-1], 31.5)
+    assert np.isclose(adj_r3.pct_change().iloc[3], 0.05)
+
+
+def test_splits_2x_3x_and_reverse_3x_do_not_distort_fwd_10d():
+    """2分割・3分割・1対3併合をまたぐ fwd_10d に -50% 等の異常値が出ず、実リターンが反映される"""
+    dates = pd.bdate_range("2026-01-01", periods=15)
+    cases = [
+        # (ticker, ticker_class, signal, pre_close, split_factor, split_day_ret)
+        ("SPLIT2", "plain", "BUY", 100.0, 0.5, 0.04),      # 2:1 分割 + 当日 +4%
+        ("SPLIT3", "plain", "BUY", 90.0, 1.0 / 3.0, -0.03),  # 3:1 分割 + 当日 -3%
+        ("REV3", "inverse_lev", "SELL", 10.0, 3.0, 0.05),  # 1:3 併合 + 当日 +5%
+    ]
+    rows = []
+    for ticker, tcls, sig, pre_px, factor, day_ret in cases:
+        for i, d in enumerate(dates):
+            close = pre_px if i < 5 else pre_px * factor * (1.0 + day_ret)
+            rows.append({
+                "signal_date": d.strftime("%Y-%m-%d"), "ticker": ticker,
+                "strategy": "トレンドフォロー",
+                "signal": sig if i == 0 else "HOLD",
+                "close": close, "rsi": 50.0, "deviation": 0.0,
+                "score": np.nan, "adx": np.nan, "ret_5d": np.nan,
+                "ticker_class": tcls, "raw_signal": np.nan,
+            })
+
+    onsets = signal_tracker.compute_onset_performance(pd.DataFrame(rows), horizons=(10,))
+    by_ticker = onsets.set_index("ticker")["fwd_10d"]
+
+    # 2分割で -50% にならず、分割当日の実変動 +4% がそのまま 10d リターンに現れる
+    assert np.isclose(by_ticker["SPLIT2"], 0.04)
+    # 3分割で -67% にならず、-3% になる
+    assert np.isclose(by_ticker["SPLIT3"], -0.03)
+    # 1:3 併合で -200% にならず、SELL 符号反転で -5% になる
+    assert np.isclose(by_ticker["REV3"], -0.05)
+
+
+def test_adjust_for_splits_does_not_touch_large_normal_moves():
+    """通常の大きな値動き (-25% や 3倍レバETFの急変 -35%/+40%/-56%) は誤補正されない"""
+    idx = pd.bdate_range("2026-01-01", periods=6)
+    # -25% 急落を含む通常銘柄
+    s_drop25 = pd.Series([100.0, 102.0, 76.5, 80.0, 78.0, 82.0], index=idx)
+    pd.testing.assert_series_equal(signal_tracker.adjust_for_splits(s_drop25), s_drop25)
+
+    # 3倍レバETFの激しい値動き (-35%, +40%, -41%, -56% [step=0.4402])
+    s_lev = pd.Series([100.0, 65.0, 91.0, 53.7, 23.64, 35.0], index=idx)
+    pd.testing.assert_series_equal(signal_tracker.adjust_for_splits(s_lev), s_lev)
+
+
+def test_adjust_for_splits_preserves_residual_on_1to10_and_multiple_splits():
+    """1:10 併合 (SOXS 実測相当) や複数回分割でも整数比補正し当日残差を温存する"""
+    idx = pd.bdate_range("2026-07-10", periods=6)
+    # 1:10 併合 + 当日実変動 -1.12% (4.65 → 45.98 相当)
+    s_soxs = pd.Series([4.08, 4.65, 45.98, 52.02, 54.85, 53.99], index=idx)
+    adj = signal_tracker.adjust_for_splits(s_soxs)
+    assert np.isclose(adj.iloc[1], 46.50)
+    assert np.isclose(adj.pct_change().iloc[2], 45.98 / 46.50 - 1.0)
+
+    # 同一系列に 2:1 分割 (+2%実変動) と 1:3 併合 (-4%実変動) が混在
+    s_multi = pd.Series([100.0, 51.0, 51.0, 146.88, 150.0, 150.0], index=idx)
+    adj_m = signal_tracker.adjust_for_splits(s_multi)
+    assert np.isclose(adj_m.iloc[0], 150.0)          # 100 * 0.5 * 3.0
+    assert np.isclose(adj_m.pct_change().iloc[1], 0.02)
+    assert np.isclose(adj_m.pct_change().iloc[3], -0.04)
+    assert np.isclose(adj_m.iloc[-1], 150.0)

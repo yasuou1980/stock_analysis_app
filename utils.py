@@ -9,14 +9,28 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+def _index_signature(index: pd.Index) -> str:
+    """インデックスの型・dtype・タイムゾーン。値のハッシュだけでは区別できない違いを拾う。"""
+    if isinstance(index, pd.MultiIndex):
+        return "MultiIndex(" + ",".join(_index_signature(level) for level in index.levels) + ")"
+    return f"{type(index).__name__}|{index.dtype}|{getattr(index, 'tz', None)}"
+
+
 def df_hash(df: pd.DataFrame) -> str:
-    """DataFrame の内容 (値・インデックス・列名) から安定したキャッシュキーを作る。
+    """DataFrame の内容 (値・インデックス・列名・dtype・タイムゾーン) から安定したキャッシュキーを作る。
 
     `df.values.tobytes()` は object 型の列を含むとメモリアドレスをバイト列にしてしまい、
     同じ内容でも毎回別のキーになる。pandas の行ハッシュ (値そのものから計算) を使う。
+    行ハッシュは tz 付きインデックスを UTC の時刻として扱うため、同じ時刻を UTC と NY 時間で表した
+    DataFrame が同じキーになってしまう。そこでインデックスの dtype・tz と列の dtype もキーに含める。
     """
     row_hashes = pd.util.hash_pandas_object(df, index=True).values.tobytes()
-    return hashlib.sha256(row_hashes + str(list(df.columns)).encode()).hexdigest()
+    meta = "|".join([
+        str(list(df.columns)),
+        _index_signature(df.index),
+        str([str(dtype) for dtype in df.dtypes]),
+    ])
+    return hashlib.sha256(row_hashes + meta.encode()).hexdigest()
 
 
 def cache_key(df: pd.DataFrame, *parts) -> str:

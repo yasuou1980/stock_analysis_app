@@ -55,10 +55,11 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
     st.title(f"🏆 プロフェッショナル株式戦略分析: {ticker}")
 
     # 前回の最適化結果と適用ボタン (適用ボタンの押下は最適化ボタンの押下とは別の再実行で処理される)
-    from optimizer_ui import OPT_RESULT_KEY, render_optimization_result
-    if st.session_state.get(OPT_RESULT_KEY):
+    from optimizer_ui import get_matching_result, render_optimization_result
+    preset_choice = st.session_state.preset_choice
+    if get_matching_result(ticker, strategy_type, start_date, end_date, preset_choice):
         with st.expander("🏆 前回の最適化結果", expanded=True):
-            render_optimization_result(ticker, strategy_type)
+            render_optimization_result(ticker, strategy_type, start_date, end_date, preset_choice)
 
     if not validate_date_range(start_date, end_date): 
         st.stop()

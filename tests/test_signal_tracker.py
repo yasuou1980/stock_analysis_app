@@ -82,7 +82,7 @@ def test_summarize_by_version_splits_on_boundaries():
     assert v1_5d["win_rate"] == 50.0
 
 
-def test_write_report_contains_version_section(tmp_path):
+def test_write_report_contains_version_section(tmp_path, monkeypatch):
     # 版別集計が出るだけの履歴を用意 (v1/v2 期間に BUY onset)
     rows = []
     for d, sig in [("2026-05-01", "BUY"), ("2026-06-15", "BUY")]:
@@ -92,6 +92,7 @@ def test_write_report_contains_version_section(tmp_path):
         rows.append(_batch_row(signal_date=str(d.date()), composite_signal="HOLD",
                                close=100.0 + i))
     signal_tracker.ingest(rows, tmp_path)
+    monkeypatch.setattr(signal_tracker, "fetch_split_events", lambda tickers, start=None, end=None: {t: {} for t in tickers})
     path = signal_tracker.write_report(tmp_path)
     text = path.read_text()
     assert "シグナル実績レポート" in text
@@ -248,12 +249,13 @@ def test_summarize_without_base_rates_keeps_nan():
     assert r["n"] == 3
 
 
-def test_write_report_contains_edge_columns(tmp_path):
+def test_write_report_contains_edge_columns(tmp_path, monkeypatch):
     rows = []
     for i, d in enumerate(pd.bdate_range("2026-05-01", periods=45)):
         sig = "BUY" if i == 0 else "HOLD"
         rows.append(_batch_row(signal_date=str(d.date()), composite_signal=sig, close=100.0 + i))
     signal_tracker.ingest(rows, tmp_path)
+    monkeypatch.setattr(signal_tracker, "fetch_split_events", lambda tickers, start=None, end=None: {t: {} for t in tickers})
 
     path = signal_tracker.write_report(tmp_path)
     text = path.read_text()
@@ -405,8 +407,8 @@ def test_compute_base_rates_resolves_nan_ticker_class_from_config():
     assert rates[5]["sell"]["n"] == 10  # 1銘柄 × 10観測
 
 
-def test_summarize_falls_back_to_overall_when_group_base_missing():
-    """該当群のベースレートが無い場合は全体ベースへフォールバックする"""
+def test_summarize_returns_nan_when_group_base_missing():
+    """対象群 (buy/sell) のベースレートが欠けた場合は全体ベースへフォールバックせず NaN にする"""
     dates = pd.bdate_range("2026-01-01", periods=15)
     # inverse_lev を含まない履歴 (sell 群が存在しない)
     hist = pd.DataFrame([
@@ -424,9 +426,31 @@ def test_summarize_falls_back_to_overall_when_group_base_missing():
     })
     out = signal_tracker.summarize(sell_onsets, horizons=(5,), base_rates=rates)
     r = out.iloc[0]
-    # sell 群が無いので全体ベース (up_rate=100%, avg_pct>0) を反転して使用
-    assert r["base_win_rate"] == 100.0 - rates[5]["up_rate"]
-    assert np.isclose(r["base_avg_pct"], -rates[5]["avg_pct"])
+    assert np.isnan(r["base_win_rate"])
+    assert np.isnan(r["base_avg_pct"])
+    assert np.isnan(r["edge_win_rate"])
+    assert np.isnan(r["edge_avg_pct"])
+
+    # 逆に inverse_lev のみの履歴 (buy 群が存在しない) → BUY が NaN になる
+    inv_hist = pd.DataFrame([
+        {"signal_date": d.strftime("%Y-%m-%d"), "ticker": "SOXS", "close": 100.0 - i, "ticker_class": "inverse_lev"}
+        for i, d in enumerate(dates)
+    ])
+    inv_rates = signal_tracker.compute_base_rates(inv_hist, horizons=(5,))
+    assert "sell" in inv_rates[5]
+    assert "buy" not in inv_rates[5]
+
+    buy_onsets = pd.DataFrame({
+        "strategy": ["トレンドフォロー"],
+        "signal": ["BUY"],
+        "fwd_5d": [0.05],
+    })
+    out_buy = signal_tracker.summarize(buy_onsets, horizons=(5,), base_rates=inv_rates)
+    rb = out_buy.iloc[0]
+    assert np.isnan(rb["base_win_rate"])
+    assert np.isnan(rb["base_avg_pct"])
+    assert np.isnan(rb["edge_win_rate"])
+    assert np.isnan(rb["edge_avg_pct"])
 
 
 def test_adjust_for_splits_handles_2x_3x_and_reverse_3x_preserving_daily_move():
@@ -516,3 +540,290 @@ def test_adjust_for_splits_preserves_residual_on_1to10_and_multiple_splits():
     assert np.isclose(adj_m.pct_change().iloc[1], 0.02)
     assert np.isclose(adj_m.pct_change().iloc[3], -0.04)
     assert np.isclose(adj_m.iloc[-1], 150.0)
+
+
+# ---------------------------------------------------------------------------
+# クロスレビュー不具合修正の再現テスト
+# ---------------------------------------------------------------------------
+def test_confirmed_splits_prevents_false_positive_on_crash():
+    """確認済み分割イベントが空なら、100→46 (-54%) や 100→54 (-46%) を分割と誤認しない"""
+    idx = pd.bdate_range("2026-01-01", periods=4)
+
+    s_46 = pd.Series([100.0, 46.0, 46.0, 46.0], index=idx)
+    adj_46 = signal_tracker.adjust_for_splits(s_46, confirmed={})
+    pd.testing.assert_series_equal(adj_46, s_46)
+    assert np.isclose(adj_46.pct_change().iloc[1], -0.54)
+
+    s_54 = pd.Series([100.0, 54.0, 54.0, 54.0], index=idx)
+    adj_54 = signal_tracker.adjust_for_splits(s_54, confirmed={})
+    pd.testing.assert_series_equal(adj_54, s_54)
+    assert np.isclose(adj_54.pct_change().iloc[1], -0.46)
+
+
+def test_confirmed_splits_adjusts_only_confirmed_events():
+    """confirmed を渡した場合は確認済みイベントのみ補正し、同系列の急落は補正しない"""
+    idx = pd.bdate_range("2026-01-01", periods=5)
+    # day1: 急落 100→46 (-54%, 分割なし), day3: 確認済み 2:1 分割 46→23
+    s = pd.Series([100.0, 46.0, 46.0, 23.0, 23.0], index=idx)
+    adj = signal_tracker.adjust_for_splits(s, confirmed={idx[3]: 2.0})
+
+    assert np.isclose(adj.iloc[0], 50.0)
+    assert np.isclose(adj.iloc[1], 23.0)
+    assert np.isclose(adj.pct_change().iloc[1], -0.54)  # 急落が -8% に書き換わらない
+    assert np.isclose(adj.pct_change().iloc[3], 0.0)    # 確認済み 2:1 分割は補正される
+
+    # tz-aware タイムスタンプと 1:10 併合 (ratio=0.1) + 範囲外イベント無視
+    tz_split_dt = pd.Timestamp(idx[2]).tz_localize("America/New_York")
+    future_dt = pd.Timestamp(idx[-1] + pd.Timedelta(days=10))
+    s_rev = pd.Series([10.0, 10.0, 102.0, 102.0, 102.0], index=idx)
+    adj_rev = signal_tracker.adjust_for_splits(s_rev, confirmed={tz_split_dt: 0.1, future_dt: 2.0})
+    assert np.isclose(adj_rev.iloc[0], 100.0)
+    assert np.isclose(adj_rev.iloc[-1], 102.0)
+    assert np.isclose(adj_rev.pct_change().iloc[2], 0.02)
+
+
+def test_heuristic_skips_nan_and_large_date_gap():
+    """ヒューリスティックは直前行 NaN (100→NaN→50) や 5 営業日超ギャップを分割扱いしない"""
+    # 100 → NaN → 50 (欠損をまたぐ)
+    idx_nan = pd.bdate_range("2026-01-01", periods=4)
+    s_nan = pd.Series([100.0, np.nan, 50.0, 50.0], index=idx_nan)
+    pd.testing.assert_series_equal(signal_tracker.adjust_for_splits(s_nan), s_nan)
+
+    # 6 営業日ギャップ (2026-01-02 金 → 2026-01-12 月: 6 営業日超のため無補正)
+    idx_gap6 = pd.DatetimeIndex(["2026-01-02", "2026-01-12", "2026-01-13"])
+    s_gap6 = pd.Series([100.0, 50.0, 50.0], index=idx_gap6)
+    pd.testing.assert_series_equal(signal_tracker.adjust_for_splits(s_gap6), s_gap6)
+
+    # 境界: 5 営業日ギャップ (2026-01-02 金 → 2026-01-09 金: ちょうど 5 営業日は補正可)
+    idx_gap5 = pd.DatetimeIndex(["2026-01-02", "2026-01-09", "2026-01-12"])
+    s_gap5 = pd.Series([100.0, 50.0, 50.0], index=idx_gap5)
+    adj_gap5 = signal_tracker.adjust_for_splits(s_gap5)
+    assert np.isclose(adj_gap5.iloc[0], 50.0)
+    assert np.isclose(adj_gap5.iloc[1], 50.0)
+
+    # docstring にヒューリスティックの誤検出リスクが明記されていること
+    assert "誤検出" in (signal_tracker.adjust_for_splits.__doc__ or "")
+
+
+def test_fetch_split_events_with_mocked_yfinance(monkeypatch):
+    """fetch_split_events は yfinance.Ticker.splits を遅延 import し、失敗銘柄のみ None を返す"""
+    class _FakeHistoryWithError:
+        _last_error = "HTTP 503"
+
+    class _FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+            if symbol == "SWALLOWED":
+                self._price_history = _FakeHistoryWithError()
+
+        @property
+        def splits(self):
+            if self.symbol == "NVDA":
+                return pd.Series(
+                    [10.0, 2.0, 4.0],
+                    index=pd.DatetimeIndex([
+                        "2024-06-10 00:00:00-04:00",  # 期間外 (前)
+                        "2026-03-10 00:00:00-04:00",  # 期間内
+                        "2026-09-01 00:00:00-04:00",  # 期間外 (後)
+                    ]),
+                )
+            if self.symbol == "AAPL":
+                return pd.Series(dtype=float)
+            if self.symbol == "BROKEN":
+                raise RuntimeError("network unreachable")
+            if self.symbol == "SWALLOWED":
+                return pd.Series(dtype=float)
+            return pd.Series(dtype=float)
+
+    fake_yf = type("FakeYF", (), {"Ticker": _FakeTicker})()
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+
+    events = signal_tracker.fetch_split_events(
+        ["NVDA", "AAPL", "BROKEN", "SWALLOWED"],
+        start="2026-01-01",
+        end="2026-06-30",
+    )
+    assert events["NVDA"] == {pd.Timestamp("2026-03-10"): 2.0}
+    assert events["AAPL"] == {}
+    assert events["BROKEN"] is None
+    assert events["SWALLOWED"] is None
+
+
+def test_split_events_propagates_across_pipeline_and_write_report(tmp_path, monkeypatch):
+    """split_events が compute_* / write_report へ伝搬し、ネットワーク不可でも落ちない"""
+    dates = pd.bdate_range("2026-05-01", periods=10)
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        # CRASH: 分割なし急落 100→46 (-54%)
+        rows.append({
+            "signal_date": ds, "ticker": "CRASH", "strategy": "トレンドフォロー",
+            "signal": "BUY" if i == 0 else "HOLD",
+            "raw_signal": "BUY" if i == 0 else "HOLD",
+            "close": 100.0 if i < 2 else 46.0,
+            "rsi": 50.0, "deviation": 0.0,
+            "score": np.nan, "adx": np.nan, "ret_5d": np.nan,
+            "ticker_class": "plain",
+        })
+        # FALLBACK: 取得失敗 (None) → ヒューリスティックで 1:10 併合補正される
+        rows.append({
+            "signal_date": ds, "ticker": "FALLBACK", "strategy": "トレンドフォロー",
+            "signal": "HOLD",
+            "raw_signal": "SELL" if i == 0 else "HOLD",
+            "close": 10.0 if i < 2 else 100.0,
+            "rsi": 50.0, "deviation": 0.0,
+            "score": np.nan, "adx": np.nan, "ret_5d": np.nan,
+            "ticker_class": "inverse_lev",
+        })
+    hist = pd.DataFrame(rows)
+    split_events = {"CRASH": {}, "FALLBACK": None}
+
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(5,), split_events=split_events)
+    assert np.isclose(onsets.loc[onsets["ticker"] == "CRASH", "fwd_5d"].iloc[0], -0.54)
+
+    rates = signal_tracker.compute_base_rates(hist, horizons=(5,), split_events=split_events)
+    # CRASH の 0,1 日目の fwd_5d は -54% として維持される (ヒューリスティックだと -8% に歪む)
+    assert rates[5]["buy"]["avg_pct"] < -20.0
+    # FALLBACK は None のためヒューリスティックが効き、10→100 併合が 0% に補正される
+    assert np.isclose(rates[5]["sell"]["avg_pct"], 0.0)
+
+    sup = signal_tracker.compute_suppressed_performance(hist, horizons=(5,), split_events=split_events)
+    assert len(sup) == 1
+    assert np.isclose(sup["fwd_5d"].iloc[0], 0.0)
+
+    # write_report: yfinance が全銘柄例外を投げても落ちない
+    class _FailingTicker:
+        def __init__(self, symbol):
+            raise RuntimeError("offline")
+
+    monkeypatch.setitem(sys.modules, "yfinance", type("FailYF", (), {"Ticker": _FailingTicker})())
+    signal_tracker.save_history(hist.reindex(columns=signal_tracker.HISTORY_COLUMNS), tmp_path)
+    report_path = signal_tracker.write_report(tmp_path)
+    assert report_path is not None and report_path.exists()
+
+    # write_report に split_events を明示渡しすると CRASH の -54% がそのまま反映される
+    report_confirmed = signal_tracker.write_report(tmp_path, split_events=split_events)
+    assert "-54.00%" in report_confirmed.read_text(encoding="utf-8")
+
+
+def test_sell_base_rate_uses_down_rate_excluding_flat():
+    """SELL ベース勝率は横ばい (0%) を勝ちに数えず、厳密な下落率 down_rate (< 0) を使う"""
+    dates = pd.bdate_range("2026-01-01", periods=10)
+    # 完全に横ばいの inverse_lev 銘柄 (全観測 fwd_5d == 0.0)
+    flat_hist = pd.DataFrame([
+        {
+            "signal_date": d.strftime("%Y-%m-%d"), "ticker": "FLATINV",
+            "strategy": "トレンドフォロー",
+            "signal": "SELL" if i == 0 else "HOLD",
+            "close": 100.0, "ticker_class": "inverse_lev",
+        }
+        for i, d in enumerate(dates)
+    ])
+    rates = signal_tracker.compute_base_rates(flat_hist, horizons=(5,))
+    assert rates[5]["up_rate"] == 0.0
+    assert rates[5]["down_rate"] == 0.0
+    assert rates[5]["sell"]["up_rate"] == 0.0
+    assert rates[5]["sell"]["down_rate"] == 0.0
+
+    sell_onsets = pd.DataFrame({
+        "strategy": ["トレンドフォロー"],
+        "signal": ["SELL"],
+        "fwd_5d": [0.0],  # 横ばいは負け (win_rate = 0%)
+    })
+    out = signal_tracker.summarize(sell_onsets, horizons=(5,), base_rates=rates)
+    r = out.iloc[0]
+    assert r["win_rate"] == 0.0
+    assert r["base_win_rate"] == 0.0   # 旧実装の 100 - up_rate だと 100% になっていた
+    assert r["edge_win_rate"] == 0.0
+
+    # 上昇・横ばい・下落が 1/3 ずつのケース
+    mixed_dates = pd.bdate_range("2026-01-01", periods=6)
+    # 1日ホライズン: 100→110 (+10%), 110→110 (0%), 110→99 (-10%) → 3観測中 up=1/3, flat=1/3, down=1/3
+    mixed_hist = pd.DataFrame([
+        {"signal_date": mixed_dates[0].strftime("%Y-%m-%d"), "ticker": "M", "close": 100.0, "ticker_class": "inverse_lev"},
+        {"signal_date": mixed_dates[1].strftime("%Y-%m-%d"), "ticker": "M", "close": 110.0, "ticker_class": "inverse_lev"},
+        {"signal_date": mixed_dates[2].strftime("%Y-%m-%d"), "ticker": "M", "close": 110.0, "ticker_class": "inverse_lev"},
+        {"signal_date": mixed_dates[3].strftime("%Y-%m-%d"), "ticker": "M", "close": 99.0, "ticker_class": "inverse_lev"},
+    ])
+    mixed_rates = signal_tracker.compute_base_rates(mixed_hist, horizons=(1,))
+    assert np.isclose(mixed_rates[1]["sell"]["up_rate"], 100.0 / 3)
+    assert np.isclose(mixed_rates[1]["sell"]["down_rate"], 100.0 / 3)
+    sell_out = signal_tracker.summarize(
+        pd.DataFrame({"strategy": ["トレンドフォロー"], "signal": ["SELL"], "fwd_1d": [0.05]}),
+        horizons=(1,),
+        base_rates=mixed_rates,
+    )
+    assert np.isclose(sell_out.iloc[0]["base_win_rate"], 100.0 / 3)
+
+
+def test_summarize_legacy_base_rates_without_group_keys_still_works():
+    """群キーを一切持たない旧形式の base_rates dict は後方互換で全体基準を使う"""
+    onsets = pd.DataFrame({
+        "strategy": ["トレンドフォロー"],
+        "signal": ["SELL"],
+        "fwd_5d": [0.05],
+    })
+    legacy_with_down = {5: {"n": 30, "up_rate": 40.0, "down_rate": 35.0, "avg_pct": 1.0}}
+    out = signal_tracker.summarize(onsets, horizons=(5,), base_rates=legacy_with_down)
+    assert out.iloc[0]["base_win_rate"] == 35.0
+    assert out.iloc[0]["base_avg_pct"] == -1.0
+
+
+def test_ticker_class_history_nan_then_plain_then_inverse_lev_masked_per_date():
+    """NaN → plain → inverse_lev と遷移する銘柄で、plain 期間が後続の inverse_lev に上書きされない"""
+    dates = pd.bdate_range("2026-01-01", periods=10)
+    # 1日ホライズンで 9 観測:
+    #   day 0..2: NaN         (config 未記載 → plain 補完 → BUY 群 3 観測, すべて上昇)
+    #   day 3..5: plain       (明示値 plain → BUY 群 3 観測, すべて上昇)
+    #   day 6..8: inverse_lev (明示値 inverse_lev → SELL 群 3 観測, すべて下落)
+    #   day 9:    終点
+    closes = [100.0, 102.0, 104.0, 106.0, 108.0, 110.0, 112.0, 108.0, 104.0, 100.0]
+    classes = [np.nan, np.nan, np.nan, "plain", "plain", "plain", "inverse_lev", "inverse_lev", "inverse_lev", "inverse_lev"]
+    hist = pd.DataFrame([
+        {"signal_date": d.strftime("%Y-%m-%d"), "ticker": "SHIFTED", "close": c, "ticker_class": cls}
+        for d, c, cls in zip(dates, closes, classes)
+    ])
+
+    rates = signal_tracker.compute_base_rates(hist, horizons=(1,))
+    assert rates[1]["n"] == 9
+    assert rates[1]["buy"]["n"] == 6
+    assert rates[1]["buy"]["up_rate"] == 100.0
+    assert rates[1]["sell"]["n"] == 3
+    assert rates[1]["sell"]["down_rate"] == 100.0
+
+    # config.toml に inverse_lev として載っている銘柄 (SOXS) でも、
+    # NaN 期間は config (inverse_lev) で補完され、plain 明示期間は BUY 群に残る
+    hist_soxs = hist.copy()
+    hist_soxs["ticker"] = "SOXS"
+    rates_soxs = signal_tracker.compute_base_rates(hist_soxs, horizons=(1,))
+    # day 0..2 (NaN → config=inverse_lev) + day 6..8 (inverse_lev) = SELL 6 観測
+    # day 3..5 (plain 明示) = BUY 3 観測
+    assert rates_soxs[1]["buy"]["n"] == 3
+    assert rates_soxs[1]["buy"]["up_rate"] == 100.0
+    assert rates_soxs[1]["sell"]["n"] == 6
+    assert rates_soxs[1]["sell"]["up_rate"] == 50.0
+    assert rates_soxs[1]["sell"]["down_rate"] == 50.0
+
+
+def test_load_ticker_class_config_uses_toml_without_tomllib(tmp_path):
+    """Python 3.10 互換: tomllib を使わず toml パッケージで config.toml を読み込める"""
+    import ast
+
+    src = Path(signal_tracker.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    imported_modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+    assert "tomllib" not in imported_modules
+    assert "toml" in imported_modules
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[ticker_classes]\ninverse_lev = ["SOXS", "SQQQ"]\nlong_lev = ["SOXL"]\n',
+        encoding="utf-8",
+    )
+    mapping = signal_tracker._load_ticker_class_config(cfg)
+    assert mapping == {"SOXS": "inverse_lev", "SQQQ": "inverse_lev", "SOXL": "long_lev"}

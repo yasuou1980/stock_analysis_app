@@ -12,8 +12,9 @@ import streamlit as st
 
 import signal_tracker
 import swing
-from backtester import calculate_indicators_and_signals, resolve_ticker_class
+from backtester import resolve_ticker_class
 from data_loader import load_data, us_eastern_today
+from ui_components import calculate_ui_signals
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ def load_universe(tickers: list[str], config: dict):
             # 1 銘柄の計算エラーで画面全体を落とさない
             try:
                 key = hashlib.sha256((str(raw.values.tobytes()) + str(params) + strategy).encode()).hexdigest()
-                frames[(ticker, strategy)] = calculate_indicators_and_signals(key, raw, params, strategy)
+                frames[(ticker, strategy)] = calculate_ui_signals(key, raw, params, strategy)
             except Exception as e:
                 logger.error(f"シグナル計算に失敗しました ({ticker}/{strategy}): {e}")
     progress.empty()

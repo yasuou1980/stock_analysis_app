@@ -16,7 +16,7 @@ import batch_runner  # noqa: E402
 import signal_tracker  # noqa: E402
 
 N_BARS = 120
-STRATEGIES = ["トレンドフォロー", "逆張り"]
+STRATEGIES = ["トレンドフォロー", "逆張り", "押し目候補"]
 
 
 def _ohlcv(seed, n=N_BARS):
@@ -89,7 +89,9 @@ def test_skipped_day_is_backfilled_in_one_run(monkeypatch, tmp_path):
 
     assert _dates(hist, "AAA", STRATEGIES[0]) == [_d(a, -3), _d(a, -2), _d(a, -1)]
     filled = hist[hist["signal_date"] == _d(a, -2)]
-    assert len(filled) == 2
+    assert sorted(filled["strategy"]) == sorted(STRATEGIES)
+    # 200 日線の計算前でも押し目候補の HOLD は記録される
+    assert filled.loc[filled["strategy"] == "押し目候補", "signal"].item() == "HOLD"
     assert filled["raw_signal"].notna().all()
     assert filled["ticker_class"].notna().all()
     assert filled["score"].notna().all()
@@ -109,7 +111,7 @@ def test_rerun_same_day_adds_nothing(monkeypatch, tmp_path):
     a = _ohlcv(6)
     first = _run(monkeypatch, tmp_path, {"AAA": a})
     second = _run(monkeypatch, tmp_path, {"AAA": a})
-    assert len(first) == len(second) == 2
+    assert len(first) == len(second) == len(STRATEGIES)
 
 
 def test_build_signal_rows_after_filters_strictly_newer():

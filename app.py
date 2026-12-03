@@ -4,8 +4,8 @@ import logging
 import hashlib
 from utils import load_config, validate_date_range, validate_data_quality
 from data_loader import load_data
-from ui_components import setup_sidebar
-from backtester import calculate_indicators_and_signals, backtest_strategy, calculate_performance_metrics, calculate_trade_metrics, resolve_ticker_class
+from ui_components import cached_backtest, calculate_ui_signals, setup_sidebar
+from backtester import calculate_performance_metrics, calculate_trade_metrics, resolve_ticker_class
 from plotting import plot_performance
 import swing_ui
 
@@ -110,7 +110,7 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
 
     with st.spinner('テクニカル指標を計算中...'):
         data_hash = hashlib.sha256((str(raw_data.values.tobytes()) + str(params) + strategy_type).encode()).hexdigest()
-        data = calculate_indicators_and_signals(data_hash, raw_data, params, strategy_type)
+        data = calculate_ui_signals(data_hash, raw_data, params, strategy_type)
 
     if data.empty: 
         st.error("分析可能なデータがありません。期間やパラメータを調整してください。")
@@ -119,7 +119,7 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
     with st.spinner('バックテストを実行中...'):
         pyramid_thr = float(params.get('pyramid_threshold', 0.10))
         results_hash = hashlib.sha256((str(data.values.tobytes()) + str(initial_capital) + str(commission_rate) + str(slippage) + position_sizing_strategy + str(ps_params) + strategy_type + str(pyramid_thr)).encode()).hexdigest()
-        results = backtest_strategy(results_hash, data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
+        results = cached_backtest(results_hash, data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
         metrics = calculate_performance_metrics(results['portfolio_values'], results['dates'])
 
     if metrics:

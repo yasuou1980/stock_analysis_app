@@ -16,30 +16,15 @@ import logging.handlers
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
 import toml
 
-# --- Streamlit をモックして非 UI 環境で動作させる ---
-# @st.cache_data だけはパススルーデコレータとして差し替え、
-# それ以外の st.error / st.info 等は MagicMock で無害化する
-_mock_st = MagicMock()
-
-def _passthrough_cache(func=None, **kwargs):
-    """@st.cache_data を「何もしないデコレータ」として振る舞わせる"""
-    if func is not None:
-        return func                    # @st.cache_data (引数なし)
-    return lambda f: f                 # @st.cache_data(ttl=...) (引数あり)
-
-_mock_st.cache_data = _passthrough_cache
-sys.modules["streamlit"] = _mock_st
-
-from backtester import calculate_indicators_and_signals, resolve_ticker_class  # noqa: E402
-from data_loader import DataFetchError, fetch_ohlcv, us_eastern_today  # noqa: E402
-import signal_tracker  # noqa: E402
-import swing  # noqa: E402
+from backtester import calculate_indicators_and_signals, resolve_ticker_class
+from data_loader import DataFetchError, fetch_ohlcv, us_eastern_today
+import signal_tracker
+import swing
 
 # ---------------------------------------------------------------------------
 # 定数
@@ -90,8 +75,8 @@ def load_data(ticker: str, start: str, end: str) -> pd.DataFrame | None:
 # シグナル計算
 # ---------------------------------------------------------------------------
 def compute_signals(raw_data: pd.DataFrame, params: dict, strategy: str) -> pd.DataFrame:
-    """シグナルを計算する (cache_data はパススルー済みなので直接呼び出し可)"""
-    return calculate_indicators_and_signals(None, raw_data.copy(), params, strategy)
+    """シグナルを計算する。"""
+    return calculate_indicators_and_signals(None, raw_data, params, strategy)
 
 
 # ---------------------------------------------------------------------------

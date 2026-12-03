@@ -199,12 +199,16 @@ def test_positions_roundtrip_drops_incomplete_rows(tmp_path):
 # ---------------------------------------------------------------------------
 # プランの過去シミュレーション
 # ---------------------------------------------------------------------------
-def test_atr_matches_backtester():
-    rng = np.random.default_rng(1)
-    prices = ohlc(100 + np.cumsum(rng.normal(0, 1, 80)))
-    expected = prices.copy()
-    _atr(expected)
-    pd.testing.assert_series_equal(swing.atr_series(prices), expected["atr"], check_names=False)
+@pytest.mark.parametrize("length", [3, 14])
+def test_atr_matches_wilder_values_after_price_gap(length):
+    prices = ohlc([100.0] * length + [105.0, 105.0])
+    # 通常の値幅は 2。ギャップ当日は当日の高値 106 − 前日終値 100 = 6。
+    after_gap = (2 * (length - 1) + 6) / length
+    next_day = (after_gap * (length - 1) + 2) / length
+    expected = pd.Series([np.nan] * (length - 1) + [2.0, after_gap, next_day], index=prices.index)
+    pd.testing.assert_series_equal(swing.atr_series(data=prices, length=length), expected)
+    _atr(prices, length)
+    pd.testing.assert_series_equal(prices["atr"], expected, check_names=False)
 
 
 def test_simulate_plan_time_exit_and_stop_exit():

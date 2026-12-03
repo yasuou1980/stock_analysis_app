@@ -265,14 +265,34 @@ def run_optimization(ticker, start_date, end_date, preset_choice, strategy_type)
     # ========================================
     # 結果表示
     # ========================================
+    # 適用ボタンは押下時の再実行 (最適化ボタンは False に戻る) でも描画・処理されなければならない。
+    # 結果を session_state に保存し、毎回の描画で呼ばれる render_optimization_result に任せる
+    st.session_state[OPT_RESULT_KEY] = {
+        'ticker': ticker, 'strategy_type': strategy_type, 'tested': actual_total, 'old_total': old_total,
+        'best_sharpe': best_sharpe, 'best_p_sharpe': best_p_sharpe, 'best_ret': best_ret, 'best_p_ret': best_p_ret,
+    }
+    render_optimization_result(ticker, strategy_type)
+
+
+OPT_RESULT_KEY = "optimization_result"
+
+
+def render_optimization_result(ticker, strategy_type):
+    """直近の最適化結果と「この設定を適用」ボタン。最適化を実行していない再描画でも呼ぶこと。
+
+    保存された結果が現在の銘柄・戦略のものでなければ何も描画しない (別の銘柄のパラメータを適用させない)。
+    """
+    result = st.session_state.get(OPT_RESULT_KEY)
+    if not result or result['ticker'] != ticker or result['strategy_type'] != strategy_type:
+        return
     st.subheader("🏆 最適化結果")
-    st.write(f"テスト済み: **{actual_total}通り**（従来{old_total:,}通り）")
+    st.write(f"テスト済み: **{result['tested']}通り**（従来{result['old_total']:,}通り）")
 
     col1, col2 = st.columns(2)
     with col1:
-        _render_best(best_sharpe, best_p_sharpe, "最高シャープレシオ", "{:.2f}", "この設定を適用 (シャープレシオ)")
+        _render_best(result['best_sharpe'], result['best_p_sharpe'], "最高シャープレシオ", "{:.2f}", "この設定を適用 (シャープレシオ)")
     with col2:
-        _render_best(best_ret, best_p_ret, "最高リターン", "{:.2f}%", "この設定を適用 (リターン)")
+        _render_best(result['best_ret'], result['best_p_ret'], "最高リターン", "{:.2f}%", "この設定を適用 (リターン)")
 
 
 def _render_best(best_value, best_params, metric_label, value_format, button_label):

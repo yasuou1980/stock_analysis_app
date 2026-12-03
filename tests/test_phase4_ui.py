@@ -1,5 +1,6 @@
 """Phase 4: プリセット/スライダー範囲、キャッシュキー、ユニバース読込のキャッシュ、最適化UIのガード。"""
 from datetime import date
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -202,3 +203,99 @@ def test_apply_buttons_enabled_when_result_exists():
     assert not at.exception
     apply_buttons = [b for b in at.button if b.label.startswith("この設定を適用")]
     assert len(apply_buttons) == 2 and not any(b.disabled for b in apply_buttons)
+
+
+# ---------------------------------------------------------------------------
+# 要件3 (追補): 適用ボタンは最適化ボタンを押していない再実行でも処理される
+# ---------------------------------------------------------------------------
+INITIAL_PARAMS = {"short_window": 10, "long_window": 40, "adx_threshold": 20}
+
+
+def optimize_then_apply_app():
+    """サイドバーの「最適化を実行」(押した run だけ True) と、毎回の描画で呼ぶ結果表示を模す。"""
+    from datetime import date as _date
+
+    import optimizer_ui as _o
+    import streamlit as _st
+
+    _st.session_state.setdefault("params", {"short_window": 10, "long_window": 40, "adx_threshold": 20})
+    if _st.button("最適化を実行"):
+        _o.run_optimization("AAA", _date(2025, 1, 1), _date(2025, 12, 31), "スイングトレード", "トレンドフォロー")
+    else:
+        _o.render_optimization_result("AAA", "トレンドフォロー")
+
+
+def click(at, label):
+    next(b for b in at.button if b.label == label).click()
+    return at.run(timeout=30)
+
+
+def test_apply_button_works_on_the_rerun_after_optimization():
+    best_sharpe = {"short_window": 15, "long_window": 50, "adx_threshold": 24}
+    best_ret = {"short_window": 20, "long_window": 65, "adx_threshold": 20}
+    with patch.object(optimizer_ui, "load_data", return_value=price_frame(seed=2)), \
+         patch.object(optimizer_ui, "_search_best", return_value=(1.2, best_sharpe, 30.0, best_ret)):
+        at = AppTest.from_function(optimize_then_apply_app).run(timeout=30)
+        assert [b.label for b in at.button] == ["最適化を実行"]  # 実行前は結果も適用ボタンも無い
+        at = click(at, "最適化を実行")
+        assert not at.exception
+        assert at.session_state["params"] == INITIAL_PARAMS
+
+        # 押下の再実行では「最適化を実行」は False。それでも結果と適用ボタンが描画され、押せば反映される
+        at = click(at, "この設定を適用 (シャープレシオ)")
+        assert not at.exception
+        assert at.session_state["params"] == best_sharpe
+        at = click(at, "この設定を適用 (リターン)")
+        assert at.session_state["params"] == best_ret
+
+
+def test_stale_result_for_other_ticker_or_strategy_is_not_rendered():
+    def app():
+        import optimizer_ui as _o
+        import streamlit as _st
+
+        _st.session_state["optimization_result"] = {
+            "ticker": "AAA", "strategy_type": "トレンドフォロー", "tested": 5, "old_total": 100,
+            "best_sharpe": 1.0, "best_p_sharpe": {"x": 1}, "best_ret": 2.0, "best_p_ret": {"x": 2}}
+        _o.render_optimization_result("BBB", "トレンドフォロー")
+        _o.render_optimization_result("AAA", "逆張り")
+
+    at = AppTest.from_function(app).run(timeout=30)
+    assert not at.exception and len(at.button) == 0
+
+
+def test_apply_button_disabled_on_rerun_when_no_result():
+    with patch.object(optimizer_ui, "load_data", return_value=price_frame(seed=2)), \
+         patch.object(optimizer_ui, "_search_best", return_value=(-999, None, -999, None)):
+        at = AppTest.from_function(optimize_then_apply_app).run(timeout=30)
+        at = click(at, "最適化を実行")
+        at.run(timeout=30)  # 次の再描画
+    apply_buttons = [b for b in at.button if b.label.startswith("この設定を適用")]
+    assert len(apply_buttons) == 2 and all(b.disabled for b in apply_buttons)
+    assert at.session_state["params"] == INITIAL_PARAMS
+
+
+def test_full_app_optimize_then_apply_updates_params():
+    """app.py 全体: サイドバーの「最適化を実行」→ 結果の適用ボタン → session_state.params に反映。"""
+    import data_loader
+
+    app_path = str(Path(__file__).resolve().parents[1] / "app.py")
+    best = {"short_window": 15, "long_window": 65, "adx_threshold": 24, "rsi_period": 15, "macd_fast": 15,
+            "macd_slow": 32, "macd_signal": 7, "score_smooth_period": 3, "ema_slope_period": 5}
+    st.cache_data.clear()
+    try:
+        with patch.object(data_loader, "fetch_ohlcv", lambda *a, **k: price_frame(seed=4, n=760)), \
+             patch.object(optimizer_ui, "_search_best", return_value=(1.5, best, 40.0, best)):
+            at = AppTest.from_file(app_path, default_timeout=120).run()
+            assert not at.exception
+            at = click(at, "最適化を実行")
+            assert not at.exception
+            assert any(b.label.startswith("この設定を適用") for b in at.button)
+            at = click(at, "この設定を適用 (シャープレシオ)")
+            assert not at.exception
+            for key, value in best.items():
+                assert at.session_state["params"][key] == value
+            # 適用後の通常描画でも、同じ銘柄・戦略なら結果パネルは残る
+            assert any(b.label.startswith("この設定を適用") for b in at.button)
+    finally:
+        st.cache_data.clear()

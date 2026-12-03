@@ -12,6 +12,7 @@ import sys
 import os
 import argparse
 import logging
+import logging.handlers
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -20,7 +21,6 @@ from unittest.mock import MagicMock
 import numpy as np
 import pandas as pd
 import toml
-import yfinance as yf
 
 # --- Streamlit をモックして非 UI 環境で動作させる ---
 # @st.cache_data だけはパススルーデコレータとして差し替え、
@@ -37,6 +37,7 @@ _mock_st.cache_data = _passthrough_cache
 sys.modules["streamlit"] = _mock_st
 
 from backtester import calculate_indicators_and_signals, resolve_ticker_class  # noqa: E402
+from data_loader import DataFetchError, fetch_ohlcv, us_eastern_today  # noqa: E402
 import signal_tracker  # noqa: E402
 import swing  # noqa: E402
 
@@ -48,6 +49,8 @@ SCRIPT_DIR = Path(__file__).parent
 # 計算・記録する戦略。「押し目候補」は BUY 候補専用 (SELL なし)
 STRATEGIES = ["トレンドフォロー", "逆張り", "押し目候補"]
 RESULTS_DIR_DEFAULT = SCRIPT_DIR / "results"
+# テキストレポートが参照する列 (rows が空でも DataFrame に必ず存在させる)
+REPORT_COLUMNS = ["strategy", "composite_signal", "ticker", "close", "rsi", "deviation"]
 
 # ---------------------------------------------------------------------------
 # ロギング設定 (ファイル + 標準出力)
@@ -59,7 +62,8 @@ def setup_logging(results_dir: Path) -> logging.Logger:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[
-            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=5_000_000, backupCount=3, encoding="utf-8"),
             logging.StreamHandler(sys.stdout),
         ],
     )
@@ -70,16 +74,15 @@ def setup_logging(results_dir: Path) -> logging.Logger:
 # データ取得 (Streamlit なし)
 # ---------------------------------------------------------------------------
 def load_data(ticker: str, start: str, end: str) -> pd.DataFrame | None:
+    """data_loader.fetch_ohlcv (リトライ・タイムアウト付き) を呼ぶ。失敗時は None。
+
+    end は当日を含む (yfinance の排他仕様は fetch_ohlcv が吸収する)。
+    米国東部時間で当日の未確定バーは fetch_ohlcv が除外する。
+    """
     try:
-        data = yf.download(ticker, start=start, end=end, auto_adjust=True, progress=False)
-        if data.empty:
-            return None
-        if isinstance(data.columns, pd.MultiIndex):
-            data.columns = data.columns.get_level_values(0)
-        data.columns = [str(col).lower() for col in data.columns]
-        data.dropna(inplace=True)
-        return data
-    except Exception as e:
+        return fetch_ohlcv(ticker, start, end)
+    except DataFetchError as e:
+        logging.getLogger(__name__).warning(f"  {ticker}: {e}")
         return None
 
 
@@ -192,7 +195,8 @@ def save_to_text(results_dir: Path, run_date: str, rows: list[dict], errors: lis
     extra_lines はシグナル一覧の後ろに追記する行 (スイング候補の売買プラン)。
     """
     text_path = results_dir / f"signals_{run_date}.txt"
-    df = pd.DataFrame(rows)
+    # rows が空 (全銘柄取得失敗) でも列アクセスで KeyError にならないよう列を明示する
+    df = pd.DataFrame(rows, columns=REPORT_COLUMNS)
 
     SIGNAL_LABEL = {"BUY": "🟢 BUY ", "SELL": "🔴 SELL", "HOLD": "⚪ HOLD"}
 
@@ -239,15 +243,17 @@ def run(dry_run: bool = False, no_db: bool = False, signals_json: Path | None = 
     batch_cfg = config.get("batch", {})
 
     tickers = batch_cfg.get("tickers", config.get("tickers", {}).get("default_tickers", []))
-    lookback_days = int(batch_cfg.get("lookback_days", 365))
+    lookback_days = int(batch_cfg.get("lookback_days", 730))
     results_dir = SCRIPT_DIR / batch_cfg.get("results_dir", "results")
 
     logger = setup_logging(results_dir)
     db_path = results_dir / "signals.db"
 
-    end_date = datetime.now().date()
+    # 取得の終了日は米国東部時間基準の「今日」 (UTC / JST どちらで動かしても
+    # 直近の確定足が落ちない)。end は当日を含む扱い。run_date は従来どおりローカル日付
+    end_date = us_eastern_today()
     start_date = end_date - timedelta(days=lookback_days)
-    run_date = end_date.isoformat()
+    run_date = datetime.now().date().isoformat()
 
     # デフォルト分析パラメータ (スイングトレード設定。アプリの候補一覧と共通)
     params = dict(swing.SIGNAL_PARAMS)

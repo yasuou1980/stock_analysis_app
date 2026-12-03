@@ -30,8 +30,8 @@ tickers = [
   # --- 主要インデックス ETF ---
   "SPY", "QQQ", "IWM",
 ]
-# 分析に使う過去データの日数
-lookback_days = 365
+# 分析に使う過去データの日数 (200日移動平均のウォームアップ込み。swing_ui も同じ値を参照する)
+lookback_days = 730
 # 結果を保存するディレクトリ (batch_runner.py からの相対パス)
 results_dir = "results"
 

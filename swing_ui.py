@@ -4,7 +4,7 @@
 """
 import hashlib
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -13,16 +13,13 @@ import streamlit as st
 import signal_tracker
 import swing
 from backtester import calculate_indicators_and_signals, resolve_ticker_class
-from data_loader import load_data
+from data_loader import load_data, us_eastern_today
 
 logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = Path(__file__).parent
 POSITIONS_PATH = SCRIPT_DIR / swing.POSITIONS_FILE
 RESULTS_DIR = SCRIPT_DIR / "results"
-# 日次バッチ (batch_runner.py) と同じ取得期間。期間を変えると指数平滑系の指標が
-# わずかにずれ、日次レポートと画面でシグナルが食い違う
-LOOKBACK_DAYS = 365
 CLASS_LABELS = {"plain": "現物・ETF", "long_lev": "レバレッジ(ロング)", "inverse_lev": "レバレッジ(インバース)"}
 
 
@@ -54,14 +51,17 @@ def settings_inputs(config: dict) -> dict:
     return settings
 
 
-def _date_range():
-    end = datetime.now().date()
-    return (end - timedelta(days=LOOKBACK_DAYS)).isoformat(), end.isoformat()
+def _date_range(config: dict):
+    """日次バッチ (batch_runner.py) と同じ取得期間・終了日の基準 (米国東部時間の今日)。
+    期間を変えると指数平滑系の指標がわずかにずれ、日次レポートと画面でシグナルが食い違う。"""
+    lookback = int(config.get("batch", {}).get("lookback_days", 730))
+    end = us_eastern_today()
+    return (end - timedelta(days=lookback)).isoformat(), end.isoformat()
 
 
 def load_universe(tickers: list[str], config: dict):
     """全銘柄の価格とシグナルを計算する。戻り値: (prices, frames, 取得失敗銘柄)。"""
-    start, end = _date_range()
+    start, end = _date_range(config)
     prices, frames, failed = {}, {}, []
     progress = st.progress(0.0, text="監視銘柄のデータを取得中...")
     for i, ticker in enumerate(tickers):
@@ -258,7 +258,7 @@ def render_positions(config: dict, settings: dict, prices: dict):
     saved = swing.load_positions(POSITIONS_PATH)
 
     if not saved.empty:
-        start, end = _date_range()
+        start, end = _date_range(config)
         results = []
         for pos in saved.to_dict("records"):
             raw = prices.get(pos["ticker"])

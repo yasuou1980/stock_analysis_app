@@ -15,8 +15,10 @@ cached_backtest = st.cache_data(backtest_strategy)
 # 参照する。二重管理すると個別分析タブと候補タブでシグナルが食い違う。
 # SIGNAL_PARAMS に無い adx_threshold は、指標計算側の既定値 (backtester: params.get('adx_threshold', 20)) と
 # 同じ 20 を明示する。pyramid_threshold はバックテスト専用でシグナルには影響しない。
+SWING_PRESET = "スイングトレード"
+
 PRESETS = {
-    "スイングトレード": {
+    SWING_PRESET: {
         **swing.SIGNAL_PARAMS,
         'adx_threshold': 20,
         'pyramid_threshold': 0.06,
@@ -116,18 +118,22 @@ def setup_sidebar(TICKERS, PRESETS, params_config):
     # --- 戦略銘柄選択時の自動最適化 ---
     # ticker / strategy / preset / 期間 が変わったときに限り自動で軽量最適化を実行し、
     # 結果を params に反映する。キャッシュにより同一条件の再実行は即時。
+    # スイングトレードのプリセットだけは対象外: 候補タブ (swing.SIGNAL_PARAMS 固定) と個別分析の
+    # シグナルを一致させるため、固定値のまま使う。最適化結果は「この設定を適用」での明示適用のみ。
     opt_key = (ticker_choice, strategy_type, preset_choice,
                start_date.isoformat(), end_date.isoformat())
     if st.session_state.get('_last_opt_key') != opt_key:
         base_params_for_opt = PRESETS[preset_choice].copy()
         # 自動最適化はあくまで補助機能。データ取得失敗や計算エラーで
         # アプリ全体が落ちないよう、失敗時はプリセット値のまま続行する。
+        optimized = None
         try:
-            with st.sidebar.spinner("🔍 自動最適化中..."):
-                optimized = auto_optimize_silent(
-                    ticker_choice, start_date.isoformat(), end_date.isoformat(),
-                    preset_choice, strategy_type, base_params_for_opt
-                )
+            if preset_choice != SWING_PRESET:
+                with st.sidebar.spinner("🔍 自動最適化中..."):
+                    optimized = auto_optimize_silent(
+                        ticker_choice, start_date.isoformat(), end_date.isoformat(),
+                        preset_choice, strategy_type, base_params_for_opt
+                    )
         except Exception as e:
             logging.getLogger(__name__).error(f"自動最適化に失敗しました ({ticker_choice}): {e}")
             optimized = None

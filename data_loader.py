@@ -56,21 +56,31 @@ def _to_date(value) -> date:
     return datetime.fromisoformat(str(value)).date()
 
 
-def drop_unfinished_bar(data: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
-    """進行中 (未確定) の当日バーを取り除く。
+def finalized_through_date(now: datetime | None = None) -> date:
+    """「確定対象日」: この日付までの日足は確定済みとして使ってよい (米国東部時間で判定)。
 
-    米国東部時間の「今日」の日付のバーが、確定時刻 (16:15 ET) より前に取得された
-    場合は、場中の暫定値なのでシグナル計算に使わない。
+    ET で 16:15 以降なら当日、それより前なら前日。取得の**開始時点**で一度だけ決めて固定し、
+    取得の除外判定 (`fetch_ohlcv`) とキャッシュキー (`load_data` など) の両方に使う。
+    こうしないと 16:15 をまたぐ取得・再描画で、古い結果が残る / 暫定足を採用する、が起きる。
+    """
+    now_et = (now or us_eastern_now()).astimezone(US_EASTERN)
+    finalized_at = now_et.replace(hour=_BAR_FINALIZED_HOUR, minute=_BAR_FINALIZED_MINUTE,
+                                  second=0, microsecond=0)
+    today = now_et.date()
+    return today if now_et >= finalized_at else today - timedelta(days=1)
+
+
+def drop_unfinished_bar(data: pd.DataFrame, now: datetime | None = None,
+                        finalized_through: date | None = None) -> pd.DataFrame:
+    """確定対象日より後 (進行中・未確定) のバーを取り除く。
+
+    finalized_through 未指定なら now (未指定なら現在時刻) から `finalized_through_date` で決める。
     """
     if data.empty:
         return data
-    now_et = (now or us_eastern_now()).astimezone(US_EASTERN)
-    last_bar_date = _to_date(data.index[-1])
-    finalized = now_et.replace(hour=_BAR_FINALIZED_HOUR, minute=_BAR_FINALIZED_MINUTE,
-                               second=0, microsecond=0)
-    if last_bar_date == now_et.date() and now_et < finalized:
-        return data.iloc[:-1]
-    return data
+    cutoff = finalized_through if finalized_through is not None else finalized_through_date(now)
+    keep = [_to_date(ts) <= cutoff for ts in data.index]
+    return data if all(keep) else data[keep]
 
 
 def _download_in_worker(ticker, start, end):
@@ -82,18 +92,22 @@ def _download_in_worker(ticker, start, end):
 
 
 def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
-                now: datetime | None = None) -> pd.DataFrame:
+                now: datetime | None = None,
+                finalized_through: date | str | None = None) -> pd.DataFrame:
     """Yahoo Finance から日足 OHLCV を取得する (Streamlit 非依存)。
 
     start / end は ISO 日付文字列・date・datetime のいずれか。**end は当日を含む**
     (yfinance の end は排他なので、内部で +1 日して渡す)。
-    exclude_unfinished=True の場合、米国東部時間で当日の未確定バーは除外する。
-    now はテスト用の現在時刻の注入。
+    exclude_unfinished=True の場合、確定対象日 (`finalized_through_date`) より後のバーは除外する。
+    確定対象日は**取得を始める時点**で決めて固定する (リトライや応答の遅れで 16:15 ET をまたいでも、
+    開始時点の判定のまま)。呼び出し側がキャッシュキーに使った日付をそのまま渡したいときは
+    finalized_through で指定する。now はテスト用の現在時刻の注入。
 
     列名は小文字に正規化し NaN 行は落とす。リトライしても取得できなければ
     DataFetchError を送出する。
     """
     start_d, end_d = _to_date(start), _to_date(end)
+    cutoff = _to_date(finalized_through) if finalized_through is not None else finalized_through_date(now)
     # yfinance の end は排他。呼び出し元が指定した終了日当日のバーを含めるため +1 日
     yf_start = start_d.isoformat()
     yf_end = (end_d + timedelta(days=1)).isoformat()
@@ -112,7 +126,7 @@ def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
             data.columns = [str(col).lower() for col in data.columns]
             data = data.dropna()
             if exclude_unfinished:
-                data = drop_unfinished_bar(data, now)
+                data = drop_unfinished_bar(data, finalized_through=cutoff)
             if not data.empty:
                 return data
 
@@ -142,21 +156,28 @@ def _get_cached_fetch():
         import streamlit as st
 
         @st.cache_data(ttl=3600, show_spinner=False)
-        def _fetch_data(ticker, start_date_str, end_date_str):
-            return fetch_ohlcv(ticker, start_date_str, end_date_str)
+        def _fetch_data(ticker, start_date_str, end_date_str, finalized_through_str):
+            # finalized_through_str は引数なのでキャッシュキーの一部になる。
+            # 16:15 ET をまたぐと別キーになり、確定した当日足を取り直す
+            return fetch_ohlcv(ticker, start_date_str, end_date_str,
+                               finalized_through=finalized_through_str)
 
         _cached_fetch = _fetch_data
     return _cached_fetch
 
 
-def load_data(ticker, start_date_str, end_date_str):
+def load_data(ticker, start_date_str, end_date_str, finalized_through=None):
     """Yahoo Financeから株価データを読み込む (Streamlit キャッシュ付き)。失敗時は None を返す。
+
+    確定対象日 (`finalized_through_date`) を呼び出し時に決め、キャッシュキーと取得の除外判定の
+    両方に使う。複数銘柄をまとめて読む呼び出し側は、同じ日付を全銘柄に使うため finalized_through を渡す。
 
     失敗（レート制限・一時的な通信エラー等）は例外として伝播させることで
     キャッシュに残さない。次回の呼び出しで再度取得を試みる。
     """
     try:
-        return _get_cached_fetch()(ticker, start_date_str, end_date_str)
+        cutoff = _to_date(finalized_through) if finalized_through is not None else finalized_through_date()
+        return _get_cached_fetch()(ticker, start_date_str, end_date_str, cutoff.isoformat())
     except Exception as e:
         logger.error(f"Data loading error for {ticker}: {e}")
         return None

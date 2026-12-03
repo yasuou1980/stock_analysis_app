@@ -149,3 +149,87 @@ def test_core_does_not_import_streamlit():
     code = "import sys, data_loader; sys.exit(1 if 'streamlit' in sys.modules else 0)"
     result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# 16:15 ET をまたぐ取得・キャッシュ: 確定対象日は取得開始時点で固定し、除外判定とキャッシュキーの両方に使う
+# ---------------------------------------------------------------------------
+def at(hour, minute, day=2):
+    return datetime(2026, 12, day, hour, minute, tzinfo=ET)
+
+
+def test_finalized_through_date_switches_at_1615_et():
+    assert str(data_loader.finalized_through_date(at(16, 14))) == "2026-12-01"  # 前日まで
+    assert str(data_loader.finalized_through_date(at(16, 15))) == "2026-12-02"  # 当日まで
+    assert str(data_loader.finalized_through_date(at(16, 16))) == "2026-12-02"
+    assert str(data_loader.finalized_through_date(at(9, 30))) == "2026-12-01"
+    # ホストのタイムゾーンに依らない: 21:16 UTC (= 16:16 ET) / 06:00 JST (= 16:00 ET の前日)
+    assert str(data_loader.finalized_through_date(datetime(2026, 12, 2, 21, 16, tzinfo=ZoneInfo("UTC")))) == "2026-12-02"
+    assert str(data_loader.finalized_through_date(datetime(2026, 12, 3, 6, 0, tzinfo=ZoneInfo("Asia/Tokyo")))) == "2026-12-01"
+
+
+class Clock:
+    """us_eastern_now の差し替え用。set() で時刻を進める"""
+
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def set(self, now):
+        self.now = now
+
+
+def test_response_arriving_after_1615_does_not_adopt_provisional_bar(monkeypatch):
+    """16:14 に始まった取得の応答が 16:16 に届いても、開始時点の判定 (前日まで) を使う"""
+    clock = Clock(at(16, 14))
+    monkeypatch.setattr(data_loader, "us_eastern_now", clock)
+    frame = _frame(["2026-12-01", "2026-12-02"])
+    calls = []
+
+    def slow_download(ticker, **kwargs):
+        calls.append(kwargs)
+        clock.set(at(16, 16))  # 応答を待つ間に 16:15 を過ぎた
+        return frame.copy()
+
+    monkeypatch.setattr(data_loader.yf, "download", slow_download)
+
+    data = data_loader.fetch_ohlcv("AAA", "2026-11-01", "2026-12-02")
+
+    assert [str(d.date()) for d in data.index] == ["2026-12-01"]
+
+
+def test_explicit_finalized_through_drives_exclusion(monkeypatch):
+    _patch_download(monkeypatch, [_frame(["2026-12-01", "2026-12-02"])])
+
+    # 現在時刻が 18:00 ET でも、呼び出し側が決めた確定対象日 (前日) を優先する
+    before = data_loader.fetch_ohlcv("AAA", "2026-11-01", "2026-12-02", now=at(18, 0),
+                                     finalized_through="2026-12-01")
+    after = data_loader.fetch_ohlcv("AAA", "2026-11-01", "2026-12-02", now=at(11, 0),
+                                    finalized_through="2026-12-02")
+
+    assert [str(d.date()) for d in before.index] == ["2026-12-01"]
+    assert [str(d.date()) for d in after.index] == ["2026-12-01", "2026-12-02"]
+
+
+def test_load_data_cache_does_not_cross_1615(monkeypatch):
+    """16:14 の取得結果 (前日まで) を、16:16 の再描画で使い回さない"""
+    import streamlit as st
+
+    clock = Clock(at(16, 14))
+    monkeypatch.setattr(data_loader, "us_eastern_now", clock)
+    calls = _patch_download(monkeypatch, [_frame(["2026-12-01", "2026-12-02"])])
+    st.cache_data.clear()
+    try:
+        first = data_loader.load_data("AAA", "2026-11-01", "2026-12-02")
+        assert [str(d.date()) for d in first.index] == ["2026-12-01"]
+        data_loader.load_data("AAA", "2026-11-01", "2026-12-02")
+        assert len(calls) == 1  # 同じ確定対象日の間はキャッシュが効く
+
+        clock.set(at(16, 16))
+        second = data_loader.load_data("AAA", "2026-11-01", "2026-12-02")
+        assert len(calls) == 2  # 16:15 をまたいだら取り直す
+        assert [str(d.date()) for d in second.index] == ["2026-12-01", "2026-12-02"]
+    finally:
+        st.cache_data.clear()

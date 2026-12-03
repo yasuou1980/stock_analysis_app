@@ -1,15 +1,15 @@
-"""backtest_strategy の約定モードと trade_id の検証。
+"""シグナルのプレフィックス不変性、約定モード、取引集計を検証する。
 
-execution_mode="close" (既定) が従来の結果と完全に一致することは、変更前のコードで生成した
-tests/fixtures/backtest_close_golden.json との比較で担保する (trade_id 列だけが追加項目)。
+close モードの golden は従来の約定明細と、同じバーの約定を反映した資産額を保持する。
 """
 import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from backtester import backtest_strategy
+from backtester import backtest_strategy, calculate_performance_metrics, calculate_trade_metrics
 from test_signal_gates import default_params, make_ohlcv, run_signals
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures" / "backtest_close_golden.json").read_text())
@@ -25,6 +25,33 @@ def golden_frame(seed):
     return make_ohlcv(100 * np.cumprod(1 + rng.normal(0.0012, 0.02, 700)))
 
 
+@pytest.mark.parametrize('strategy, seed', [
+    ('トレンドフォロー', 5), ('逆張り', 2), ('レジーム切替', 5), ('押し目候補', 3),
+])
+def test_signals_are_invariant_to_extending_the_input(strategy, seed):
+    raw = golden_frame(seed).iloc[:240]
+    params = default_params(long_window=200)
+    columns = ['raw_signal', 'composite_signal']
+    full = run_signals(raw, params, strategy)[columns]
+    assert full['composite_signal'].eq('BUY').any()
+    for k in range(len(raw)):
+        prefix = run_signals(raw.iloc[:k], params, strategy)[columns]
+        expected = full.loc[full.index < raw.index[k]]
+        pd.testing.assert_frame_equal(prefix, expected, obj=f"{strategy}, k={k}")
+
+
+def test_weekly_filter_starts_with_the_fortieth_completed_week():
+    dates = pd.bdate_range('2025-01-06', periods=206)
+    closes = np.linspace(100, 80, len(dates))
+    closes[204:] = 130  # 41 週目の金曜に週足が上向く。
+    raw = make_ohlcv(closes).set_axis(dates)
+    result = run_signals(raw, default_params(long_window=200), 'トレンドフォロー')
+    weekly_up = result['weekly_trend_up']
+    assert weekly_up.loc[:dates[199]].all()  # 40 週目の金曜までは準備期間。
+    assert not weekly_up.loc[dates[200]:dates[204]].any()
+    assert weekly_up.loc[dates[205]]  # 金曜の終値は翌週から使用する。
+
+
 def normalize(trades):
     return [{k: (None if v is None else (str(v) if k == 'date' else v)) for k, v in t.items() if k != 'trade_id'}
             for t in trades]
@@ -34,7 +61,7 @@ def normalize(trades):
 @pytest.mark.parametrize("strategy", STRATEGIES)
 @pytest.mark.parametrize("sizing", list(SIZINGS))
 @pytest.mark.parametrize("explicit_mode", [False, True])
-def test_close_mode_matches_pre_change_results(seed, strategy, sizing, explicit_mode):
+def test_close_mode_matches_golden(seed, strategy, sizing, explicit_mode):
     data = run_signals(golden_frame(seed), default_params(), strategy)
     kwargs = {"execution_mode": "close"} if explicit_mode else {}
     result = backtest_strategy("x", data, 10000, 0.001, 0.0005, sizing, SIZINGS[sizing], strategy, 0.06, **kwargs)
@@ -81,10 +108,6 @@ def test_next_open_requires_open_and_low_columns():
 # ---------------------------------------------------------------------------
 # 手組みのシナリオ: ピラミッディング + 部分利確 + 損切り + 最終日の保有
 # ---------------------------------------------------------------------------
-import pandas as pd
-
-from backtester import calculate_trade_metrics
-
 COMMISSION, SLIPPAGE = 0.001, 0.0005
 FIXED_RATIO = {'fixed_ratio': 0.5}
 
@@ -119,9 +142,9 @@ CLOSE_SCENARIO = [
 ]
 
 
-def run_scenario(bars, mode="close"):
+def run_scenario(bars, mode="close", *, commission=COMMISSION, slippage=SLIPPAGE):
     data = scenario_frame(bars)
-    result = backtest_strategy("x", data, 10000, COMMISSION, SLIPPAGE, "固定ポートフォリオ比率", FIXED_RATIO,
+    result = backtest_strategy("x", data, 10000, commission, slippage, "固定ポートフォリオ比率", FIXED_RATIO,
                                "トレンドフォロー", 0.06, execution_mode=mode)
     return result, pd.DataFrame(result['trades'])
 
@@ -169,6 +192,32 @@ def test_flat_account_balance_equals_total_pnl():
     assert metrics['open_trades'] == 0
     assert metrics['total_trades'] == 2
     assert metrics['total_pnl'] == pytest.approx(result['portfolio_values'][-1] - 10000)
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_trade_metrics_count_an_open_trade_without_any_exits(legacy):
+    _, trades = run_scenario([flat(100, 'BUY')])
+    if legacy:
+        trades = trades.drop(columns='trade_id')
+    metrics = calculate_trade_metrics(trades)
+    assert metrics['open_trades'] == 1
+    assert metrics['total_trades'] == 0
+    assert (metrics['max_win_streak'], metrics['max_loss_streak']) == (0, 0)
+
+
+def test_trade_metrics_count_zero_open_trades_for_an_empty_history():
+    metrics = calculate_trade_metrics(pd.DataFrame())
+    assert metrics['open_trades'] == metrics['total_trades'] == 0
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('exit_price, streaks', [(101, (1, 0)), (99, (0, 1))])
+def test_trade_metrics_report_zero_for_the_absent_streak(legacy, exit_price, streaks):
+    _, trades = run_scenario([flat(100, 'BUY'), flat(exit_price, 'SELL')], commission=0, slippage=0)
+    if legacy:
+        trades = trades.drop(columns='trade_id')
+    metrics = calculate_trade_metrics(trades)
+    assert (metrics['max_win_streak'], metrics['max_loss_streak']) == streaks
 
 
 def test_legacy_frame_without_trade_id_falls_back_to_one_to_one():
@@ -226,6 +275,64 @@ def test_next_open_gap_down_fills_at_open():
     _, trades = run_scenario(bars, "next_open")
     stop = trades[trades['action'] == 'STOP_LOSS'].iloc[0]
     assert stop['price'] == pytest.approx(95 * (1 - SLIPPAGE))
+
+
+def test_next_open_uses_the_higher_protective_stop():
+    bars = [flat(100, 'BUY'), flat(100), flat(104, 'BUY'), (104, 105, 97, 103, 'HOLD')]
+    _, trades = run_scenario(bars, 'next_open', commission=0, slippage=0)
+    assert list(trades['action']) == ['BUY', 'TRAILING_STOP']
+    assert trades.iloc[-1]['price'] == 101
+
+
+def test_next_open_gap_stop_cancels_the_pending_pyramid_order():
+    bars = [flat(100, 'BUY'), flat(100), flat(112, 'BUY'), (107, 108, 97, 105, 'HOLD')]
+    _, trades = run_scenario(bars, 'next_open', commission=0, slippage=0)
+    assert list(trades['action']) == ['BUY', 'TRAILING_STOP']
+    assert trades.iloc[-1]['price'] == 107
+    assert trades.iloc[-1]['shares'] == 50
+
+
+def test_next_open_pyramid_order_precedes_an_intraday_stop():
+    bars = [flat(100, 'BUY'), flat(100), flat(112, 'BUY'), (110, 111, 108, 109, 'HOLD')]
+    _, trades = run_scenario(bars, 'next_open', commission=0, slippage=0)
+    assert list(trades['action']) == ['BUY', 'PYRAMID_ADD', 'TRAILING_STOP']
+    assert trades.iloc[-1]['price'] == pytest.approx(109.2)
+    assert trades.iloc[-1]['shares'] == pytest.approx(trades.iloc[:2]['shares'].sum())
+
+
+def test_next_open_stop_does_not_discard_the_new_close_signal():
+    bars = [flat(100, 'BUY'), flat(100), (100, 101, 95, 99, 'BUY'), flat(101)]
+    result, trades = run_scenario(bars, 'next_open', commission=0, slippage=0)
+    assert list(trades['action']) == ['BUY', 'STOP_LOSS', 'BUY']
+    assert list(trades['trade_id']) == [1, 1, 2]
+    assert trades.iloc[-1]['date'] == result['dates'][-1]
+    assert trades.iloc[-1]['price'] == 101
+
+
+def test_final_bar_intraday_stop_is_reflected_in_equity_and_return():
+    bars = [flat(100, 'BUY'), flat(100), (100, 101, 95, 99, 'HOLD')]
+    result, trades = run_scenario(bars, 'next_open', commission=0, slippage=0)
+    assert result['portfolio_values'] == [10000, 10000, 9900]
+    assert trades.iloc[-1]['price'] == 98
+    assert calculate_trade_metrics(trades)['total_pnl'] == -100
+    metrics = calculate_performance_metrics(result['portfolio_values'], result['dates'])
+    assert metrics['total_return'] == pytest.approx(-1)
+
+
+def test_close_equity_includes_first_bar_entry_and_final_bar_exit_costs():
+    result, trades = run_scenario([flat(100, 'BUY'), flat(100, 'SELL')], commission=0.01, slippage=0)
+    assert result['portfolio_values'] == [9950, 9900]
+    assert calculate_trade_metrics(trades)['total_pnl'] == -100
+    metrics = calculate_performance_metrics(result['portfolio_values'], result['dates'])
+    assert metrics['total_return'] == pytest.approx(-1)
+    assert metrics['max_drawdown'] == pytest.approx(-1)
+
+
+def test_single_close_bar_return_uses_initial_capital():
+    result, _ = run_scenario([flat(100, 'BUY')], commission=0.01, slippage=0)
+    metrics = calculate_performance_metrics(result['portfolio_values'], result['dates'])
+    assert result['portfolio_values'] == [9950]
+    assert metrics['total_return'] == pytest.approx(-0.5)
 
 
 def test_next_open_stop_on_entry_bar_and_account_reconciles():

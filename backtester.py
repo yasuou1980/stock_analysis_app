@@ -372,26 +372,18 @@ def _compute_trend_signals(data, params, gates):
     else:
         vol_condition = np.ones(len(data), dtype=bool)
 
-    # マルチタイムフレームフィルタ
-    try:
+    # 月曜に確定する前週の終値を使い、必要本数が揃うまで閾値を補正しない。
+    weekly_up = weekly_down = np.zeros(len(data), dtype=bool)
+    if isinstance(data.index, pd.DatetimeIndex):
         wk_short = max(params['short_window'] // 5, 2)
         wk_long  = max(params['long_window'] // 5, 3)
-        weekly_close = data['close'].resample('W').last().dropna()
-        if len(weekly_close) >= max(wk_long, 5):
-            weekly_ema_s = weekly_close.ewm(span=wk_short, adjust=False).mean()
-            weekly_ema_l = weekly_close.ewm(span=wk_long,  adjust=False).mean()
-            weekly_bull = (weekly_ema_s > weekly_ema_l)
-            data['weekly_trend_up'] = weekly_bull.reindex(data.index, method='ffill').fillna(False)
-        else:
-            data['weekly_trend_up'] = True
-    except Exception:
-        data['weekly_trend_up'] = True
-
-    # 週足MTF はソフトフィルタに変更:
-    # ハード AND ではなく、週足と不一致の場合のみ閾値を厳しく(+1.5)することで
-    # 週足転換点や調整後の再上昇を拾いやすくする
-    weekly_up   = data['weekly_trend_up'].values
-    weekly_down = ~weekly_up
+        weekly_close = data['close'].resample('W-MON', closed='left', label='right').last().dropna()
+        weekly_ema_s = _ema(weekly_close, wk_short)
+        weekly_ema_l = weekly_close.ewm(span=wk_long, adjust=False, min_periods=max(wk_long, 5)).mean()
+        weekly_spread = (weekly_ema_s - weekly_ema_l).reindex(data.index, method='ffill')
+        weekly_up = weekly_spread.gt(0).to_numpy()
+        weekly_down = weekly_spread.le(0).to_numpy()
+    data['weekly_trend_up'] = ~weekly_down
 
     # トレンド強度に応じた適応的シグナル閾値
     if adx_col:
@@ -408,8 +400,8 @@ def _compute_trend_signals(data, params, gates):
         sell_threshold = np.full(len(data), -5.0)
 
     # MTF 不一致時のペナルティを閾値に加算（買い:+1.5 / 売り:-1.5）
-    buy_threshold_adj  = buy_threshold  + np.where(weekly_up, 0.0, 1.5)
-    sell_threshold_adj = sell_threshold + np.where(weekly_down, 0.0, -1.5)
+    buy_threshold_adj  = buy_threshold  + np.where(weekly_down, 1.5, 0.0)
+    sell_threshold_adj = sell_threshold + np.where(weekly_up, -1.5, 0.0)
 
     buy_raw     = (scores >= buy_threshold_adj)  & vol_condition
     buy_signal  = buy_raw & gates['buy_ok']
@@ -651,11 +643,10 @@ def calculate_indicators_and_signals(data_hash, _data, params, strategy_type="�
     data['ema50'] = _ema(data['close'], length=50)
     data['ema200'] = _ema(data['close'], length=200)
 
-    # 移動平均乖離率
-    if 'sma_long' in data.columns and not data['sma_long'].isnull().all() and not (data['sma_long'] == 0).any():
-        data['deviation'] = ((data['close'] - data['sma_long']) / data['sma_long']) * 100
-    else:
-        data['deviation'] = 0
+    # 移動平均が 0 のバーだけ乖離率を 0 にする。
+    sma_long = data['sma_long']
+    nonzero_sma = sma_long.ne(0)
+    data['deviation'] = ((data['close'] - sma_long) / sma_long.where(nonzero_sma) * 100).where(nonzero_sma, 0)
 
     data['volatility'] = data['close'].pct_change(fill_method=None).rolling(window=30).std()
 
@@ -714,6 +705,14 @@ def calculate_position_size(price, volatility, portfolio_value, strategy, params
 EXECUTION_MODES = ("close", "next_open")
 
 
+class _PortfolioValues(list):
+    """バーごとの資産額と、初回約定前の元本を保持する。"""
+
+    def __init__(self, initial_capital):
+        super().__init__()
+        self.initial_capital = initial_capital
+
+
 def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type="トレンドフォロー", pyramid_threshold=0.10, execution_mode="close"):
     """バックテストを実行する。data_hash は既存呼び出しとの互換用。
 
@@ -723,9 +722,9 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
 
     execution_mode:
       "close"     シグナル当日の終値で約定し、損切り・トレーリングも終値で判定する (従来どおり)。
-      "next_open" シグナルの翌バー始値で買い (買い増しも同様)、損切り・トレーリングは当日の
-                  安値で判定する (窓を開けて下で寄った日は始値で約定)。swing.simulate_plan と
-                  同じ前提。シグナルによる利確・手仕舞い (SELL / TAKE_PROFIT / 部分利確 /
+      "next_open" 寄り付きで既存ストップを判定してから、前バーの買い注文 (買い増しを含む) を処理する。
+                  場中は有効なストップのうち高い水準を安値で判定する。
+                  シグナルによる利確・手仕舞い (SELL / TAKE_PROFIT / 部分利確 /
                   時間切れ) は従来どおり当日終値。ATR・ボラティリティはシグナル確定バーの値を使う。
     """
     if execution_mode not in EXECUTION_MODES:
@@ -737,7 +736,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
     portfolio = {'cash': initial_capital, 'shares': 0}
     trade_id = 0
     pending_signal = None  # next_open: シグナルが出たバーの行。次のバー始値で約定する
-    portfolio_values = []
+    portfolio_values = _PortfolioValues(initial_capital)
     trades = []
     current_entry_price = 0
     stop_loss_price = 0
@@ -812,82 +811,77 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                                    'shares': shares_to_add, 'price': buy_price, 'value': cost,
                                    'pnl_pct': None, 'hold_days': None})
 
+    def _protective_stop():
+        if trailing_stop_price > stop_loss_price:
+            return trailing_stop_price, 'TRAILING_STOP', 'trail'
+        return stop_loss_price, 'STOP_LOSS', 'stop'
+
+    def _execute_stop(i, base_price, action, reason):
+        nonlocal current_entry_price, highest_price_since_entry, stop_loss_price, trailing_stop_price
+        nonlocal pyramid_count, partial_taken, hold_days
+        sell_price = base_price * (1 - slippage)
+        revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
+        pnl_exit = (sell_price - current_entry_price) / current_entry_price
+        trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': action, 'exit_reason': reason,
+                       'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
+                       'pnl_pct': round(pnl_exit * 100, 2), 'hold_days': hold_days})
+        portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
+        current_entry_price = highest_price_since_entry = 0
+        stop_loss_price = trailing_stop_price = 0
+        pyramid_count = hold_days = 0
+        partial_taken = False
+
     for i in range(len(_data)):
         row = _data.iloc[i]
-        # next_open: 前バーで出たシグナルを今バーの始値で約定する (損切り判定より先)
-        if pending_signal is not None:
+        if next_open:
             open_price = row['open']
-            _attempt_buy(i, open_price, pending_signal, portfolio['cash'] + portfolio['shares'] * open_price)
+            stop_price, stop_action, stop_reason = _protective_stop()
+            if portfolio['shares'] > 0 and stop_price > 0 and open_price <= stop_price:
+                hold_days += 1
+                _execute_stop(i, open_price, stop_action, stop_reason)
+            elif pending_signal is not None:
+                _attempt_buy(i, open_price, pending_signal, portfolio['cash'] + portfolio['shares'] * open_price)
             pending_signal = None
-        current_portfolio_value = portfolio['cash'] + (portfolio['shares'] * row['close'])
-        portfolio_values.append(current_portfolio_value)
 
         if portfolio['shares'] > 0:
             hold_days += 1
-
-        bar_mode = _bar_mode_of(row)
-
-        # --- ATRベースの動的損切り ---
-        if portfolio['shares'] > 0 and current_entry_price > 0:
-            triggered = False
-            stop_action = 'STOP_LOSS'
-            exit_reason_stop = 'stop'
-            stop_fill = row['close']
             if next_open:
-                # 前バーまでに決まった損切り水準に今バーの安値が届いたか。窓を開けて下で寄れば始値で約定
-                if stop_loss_price > 0 and row['low'] <= stop_loss_price:
-                    triggered = True
-                    stop_fill = min(row['open'], stop_loss_price)
-                elif trailing_stop_price > 0 and row['low'] <= trailing_stop_price:
-                    triggered = True
-                    stop_action = 'TRAILING_STOP'
-                    exit_reason_stop = 'trail'
-                    stop_fill = min(row['open'], trailing_stop_price)
+                stop_price, stop_action, stop_reason = _protective_stop()
+                if stop_price > 0 and row['low'] <= stop_price:
+                    _execute_stop(i, min(open_price, stop_price), stop_action, stop_reason)
 
-            if not triggered:
-                highest_price_since_entry = max(highest_price_since_entry, row['close'])
-                current_atr = row.get('atr', 0)
-                pnl_pct_now = (row['close'] - current_entry_price) / current_entry_price
+        stopped_at_close = False
+        if portfolio['shares'] > 0:
+            highest_price_since_entry = max(highest_price_since_entry, row['close'])
+            current_atr = row.get('atr', 0)
+            pnl_pct_now = (row['close'] - current_entry_price) / current_entry_price
 
-                if current_atr > 0:
-                    # トレイリング幅を緩めて「勝ち馬を走らせる」
-                    # +20% 超 & RSI 過熱: 2.2 (旧 1.8) / +10% 超: 2.8 (旧 2.2) / それ以下: 3.0
-                    if pnl_pct_now > 0.20 and row.get('rsi', 0) > 70:
-                        dynamic_trailing_mult = 2.2
-                    elif pnl_pct_now > 0.10:
-                        dynamic_trailing_mult = 2.8
-                    else:
-                        dynamic_trailing_mult = trailing_atr_mult
-                    new_trailing = highest_price_since_entry - current_atr * dynamic_trailing_mult
-                    trailing_stop_price = max(trailing_stop_price, new_trailing)
+            if current_atr > 0:
+                # +20% 超 & RSI 過熱: 2.2 / +10% 超: 2.8 / それ以下: 3.0
+                if pnl_pct_now > 0.20 and row.get('rsi', 0) > 70:
+                    dynamic_trailing_mult = 2.2
+                elif pnl_pct_now > 0.10:
+                    dynamic_trailing_mult = 2.8
+                else:
+                    dynamic_trailing_mult = trailing_atr_mult
+                new_trailing = highest_price_since_entry - current_atr * dynamic_trailing_mult
+                trailing_stop_price = max(trailing_stop_price, new_trailing)
 
-                if next_open:
-                    pass  # 損切り判定は上の安値判定のみ。今バーで更新した水準は次バーから効く
-                elif stop_loss_price > 0 and row['close'] <= stop_loss_price:
-                    triggered = True
+            # next_open では引けで更新した水準を翌バーから使う。
+            if not next_open:
+                if stop_loss_price > 0 and row['close'] <= stop_loss_price:
+                    _execute_stop(i, row['close'], 'STOP_LOSS', 'stop')
+                    stopped_at_close = True
                 elif trailing_stop_price > 0 and row['close'] <= trailing_stop_price:
-                    triggered = True
-                    stop_action = 'TRAILING_STOP'
-                    exit_reason_stop = 'trail'
-
-            if triggered:
-                sell_price = stop_fill * (1 - slippage)
-                revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                pnl_exit = (sell_price - current_entry_price) / current_entry_price
-                trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': stop_action, 'exit_reason': exit_reason_stop,
-                               'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
-                               'pnl_pct': round(pnl_exit * 100, 2), 'hold_days': hold_days})
-                portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
-                current_entry_price = 0; highest_price_since_entry = 0
-                stop_loss_price = 0; trailing_stop_price = 0
-                pyramid_count = 0; partial_taken = False; hold_days = 0
-                continue
+                    _execute_stop(i, row['close'], 'TRAILING_STOP', 'trail')
+                    stopped_at_close = True
 
         # --- エントリーロジック ---
         if row['composite_signal'] == "BUY":
             if next_open:
                 pending_signal = row  # 次バーの始値で約定 (新規 / 買い増しの判定もそのとき行う)
-            else:
+            elif not stopped_at_close:
+                current_portfolio_value = portfolio['cash'] + portfolio['shares'] * row['close']
                 _attempt_buy(i, row['close'], row, current_portfolio_value)
 
         elif row['composite_signal'] == "SELL" and portfolio['shares'] > 0:
@@ -903,6 +897,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
             pyramid_count = 0; partial_taken = False; hold_days = 0
 
         elif portfolio['shares'] > 0:
+            bar_mode = _bar_mode_of(row)
             pnl_pct = (row['close'] - current_entry_price) / current_entry_price if current_entry_price > 0 else 0
             r_pct = (entry_atr * stop_loss_atr_mult) / current_entry_price if current_entry_price > 0 else 0.04
 
@@ -1056,14 +1051,20 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                         stop_loss_price = max(stop_loss_price, current_entry_price)
                         partial_taken = True
 
+        portfolio_values.append(portfolio['cash'] + portfolio['shares'] * row['close'])
+
     return {'portfolio_values': portfolio_values, 'dates': _data.index, 'trades': trades}
 
 def calculate_performance_metrics(_portfolio_values, _dates):
-    if len(_portfolio_values) < 2: return {}
-    returns = pd.Series(_portfolio_values, index=_dates).pct_change().dropna()
+    if len(_portfolio_values) == 0: return {}
+    equity = pd.Series(_portfolio_values, index=_dates)
+    initial_capital = getattr(_portfolio_values, 'initial_capital', None)
+    if initial_capital is not None:
+        equity = pd.concat([pd.Series([initial_capital]), equity], ignore_index=True)
+    returns = equity.pct_change().dropna()
     if returns.empty: return {}
-    total_return = (_portfolio_values[-1] / _portfolio_values[0] - 1) * 100
-    pv_arr = np.array(_portfolio_values)
+    total_return = (equity.iloc[-1] / equity.iloc[0] - 1) * 100
+    pv_arr = equity.to_numpy()
     running_max = np.maximum.accumulate(pv_arr)
     max_dd = np.min((pv_arr - running_max) / running_max) * 100 if running_max.any() and (running_max > 0).any() else 0
     sharpe = (returns.mean() / returns.std()) * np.sqrt(252) if returns.std() > 0 else 0
@@ -1079,8 +1080,8 @@ EXIT_ACTIONS = FULL_EXIT_ACTIONS + ('PARTIAL_TAKE_PROFIT',)
 
 
 def _streak_lengths(is_win):
-    """勝ち負けの並びから、連勝 (正) / 連敗 (負) の連続数の推移を返す。"""
-    streaks = []
+    """0 を起点に、連勝 (正) / 連敗 (負) の連続数の推移を返す。"""
+    streaks = [0]
     current_streak = 0
     for win in is_win:
         if win:
@@ -1111,6 +1112,25 @@ def _exit_breakdown(trades_df):
     return breakdown
 
 
+def _unclosed_trade_metrics(open_trades):
+    return {
+        'open_trades': open_trades,
+        'total_trades': 0,
+        'total_pnl': 0,
+        'avg_hold_days': 0,
+        'max_hold_days': 0,
+        'min_hold_days': 0,
+        'win_rate': 0,
+        'avg_win': 0,
+        'avg_loss': 0,
+        'profit_factor': 0,
+        'max_win_streak': 0,
+        'max_loss_streak': 0,
+        'stop_loss_count': 0,
+        'trailing_stop_count': 0,
+    }
+
+
 def calculate_trade_metrics(trades_df):
     """取引統計。trade_id 列があれば、ラウンドトリップ (新規 BUY から全決済まで) 単位で集計する。
 
@@ -1119,7 +1139,8 @@ def calculate_trade_metrics(trades_df):
     全決済に至っていない (最終日に保有中の) ラウンドトリップは統計に含めず、open_trades に件数だけ出す。
     trade_id 列が無い旧形式の DataFrame は、従来どおり BUY と決済を先頭から 1 対 1 で対応させる。
     """
-    if trades_df.empty: return {}
+    if trades_df.empty:
+        return _unclosed_trade_metrics(0)
     if 'trade_id' not in trades_df.columns or trades_df['trade_id'].isna().all():
         return _calculate_trade_metrics_legacy(trades_df)
 
@@ -1141,7 +1162,7 @@ def calculate_trade_metrics(trades_df):
         trips.append({'pnl': pnl, 'ret': pnl / invested if invested > 0 else 0.0, 'hold_days': hold})
 
     if not trips:
-        return {}
+        return _unclosed_trade_metrics(open_trades)
 
     holds = [t['hold_days'] for t in trips]
     metrics = {
@@ -1174,9 +1195,11 @@ def _calculate_trade_metrics_legacy(trades_df):
     """trade_id 列が無い旧形式用。BUY と決済を先頭から 1 対 1 で対応させる (買い増し・部分利確は考慮しない)。"""
     buys = trades_df[trades_df['action'] == 'BUY']
     # #7 TAKE_PROFIT を売り一覧に追加（従来のバグ修正）
-    sells = trades_df[trades_df['action'].isin(['SELL', 'STOP_LOSS', 'TRAILING_STOP', 'TAKE_PROFIT'])]
+    sells = trades_df[trades_df['action'].isin(FULL_EXIT_ACTIONS)]
 
-    if buys.empty or sells.empty: return {}
+    if sells.empty:
+        return _unclosed_trade_metrics(len(buys))
+    if buys.empty: return {}
 
     min_len = min(len(buys), len(sells))
 
@@ -1211,8 +1234,8 @@ def _calculate_trade_metrics_legacy(trades_df):
         total_loss = abs(sum(losses)) if losses else 0
         metrics['profit_factor'] = total_profit / total_loss if total_loss > 0 else float('inf') if total_profit > 0 else 0
         streaks = _streak_lengths([r > 0 for r in trade_returns])
-        metrics['max_win_streak'] = max(streaks) if streaks else 0
-        metrics['max_loss_streak'] = abs(min(streaks)) if streaks else 0
+        metrics['max_win_streak'] = max(streaks)
+        metrics['max_loss_streak'] = abs(min(streaks))
         metrics['stop_loss_count'] = len(trades_df[trades_df['action'] == 'STOP_LOSS'])
         metrics['trailing_stop_count'] = len(trades_df[trades_df['action'] == 'TRAILING_STOP'])
 

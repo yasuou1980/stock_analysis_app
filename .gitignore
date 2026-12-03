@@ -16,3 +16,6 @@ results/launchd_stderr.log
 
 # 保有ポジション (個人の売買記録。公開リポジトリに載せない)
 positions.csv
+
+# 検証スクリプトの価格キャッシュ
+studies/.cache/

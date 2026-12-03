@@ -24,13 +24,18 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import toml
 
 logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = Path(__file__).parent
+CONFIG_PATH = SCRIPT_DIR / "config.toml"
 RESULTS_DIR_DEFAULT = SCRIPT_DIR / "results"
 HISTORY_NAME = "signals_history.csv"
 REPORT_NAME = "performance_report.txt"
+
+TICKER_CLASS_PLAIN = "plain"
+TICKER_CLASS_INVERSE_LEV = "inverse_lev"
 
 # フォワードリターンの計測ホライズン (営業日)
 HORIZONS = (5, 10, 20)
@@ -192,74 +197,427 @@ def backfill_from_text(results_dir: Path = RESULTS_DIR_DEFAULT) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # フォワードリターン計測
 # ---------------------------------------------------------------------------
-# 併合・分割の判定閾値。3倍レバETFでも原資産が±133%動かない限り
-# 1日でこの倍率には達しないため、超えた場合は株式分割/併合と判断する。
+# 併合・分割の判定パラメータ。
+# 一般的な分割比率 (2, 3, 4, 5, 10, 20 およびその逆数) に対する相対誤差
+# |step / r - 1| が SPLIT_TOLERANCE 以内なら、その整数比 r へ丸めて過去側を補正し、
+# 分割当日の実際の日次変動成分 (残差) を温存する。
+# 候補外の比率でも SPLIT_RATIO 以上 (または 1/SPLIT_RATIO 以下) の極端な跳ねは
+# 最寄りの整数比に丸めて補正する。
+# 4年バックフィル・本番履歴の3倍レバETF急変 (SOXS -56.0% [step=0.4402],
+# SOXL +54.8% [step=1.5479], SOXS -40.9% [step=0.5905]) を実測検証し、
+# ±10% 許容幅で誤検出ゼロかつ実測の 1:10 併合 (SOXS step=9.888) を正確に捕捉する設計。
 SPLIT_RATIO = 4.0
+SPLIT_CANDIDATES = (2, 3, 4, 5, 10, 20)
+SPLIT_TOLERANCE = 0.10
+MAX_SPLIT_GAP_BDAYS = 5
 
 
-def adjust_for_splits(series: pd.Series, ratio: float = SPLIT_RATIO) -> pd.Series:
-    """未調整の株式分割/併合を検出し、価格系列を連続になるよう遡って補正する。
+def _normalize_date(d) -> pd.Timestamp:
+    """日付/タイムスタンプをタイムゾーンなしの日付 (00:00:00) に正規化する。"""
+    ts = pd.Timestamp(d)
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    return ts.normalize()
 
-    yfinance の終値が併合を反映しないまま記録されると、その日をまたぐ
+
+def _index_as_naive_dates(index: pd.Index) -> pd.DatetimeIndex | None:
+    """インデックスをタイムゾーンなしの日付 DatetimeIndex へ変換する (日付でなければ None)。"""
+    if isinstance(index, pd.DatetimeIndex):
+        idx = index.tz_localize(None) if index.tz is not None else index
+        return idx.normalize()
+    if pd.api.types.is_numeric_dtype(index):
+        return None
+    try:
+        idx = pd.DatetimeIndex(pd.to_datetime(index))
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        return idx.normalize()
+    except Exception:
+        return None
+
+
+def fetch_split_events(
+    tickers,
+    start=None,
+    end=None,
+) -> dict[str, dict[pd.Timestamp, float] | None]:
+    """yfinance の `Ticker(t).splits` から確認済みの株式分割/併合イベントを取得する。
+
+    `yfinance` は遅延 import し、取得に失敗した銘柄 (ネットワーク不可・例外・
+    yfinance 内部エラーを含む) は `None` を返す (呼び出し側はその銘柄だけ従来の
+    ヒューリスティックにフォールバックする)。
+
+    戻り値:
+        {ticker: {分割日(tzなし正規化Timestamp): 分割比率(float)} | None}
+        比率は yfinance 規約 (新株数 / 旧株数: 2:1 分割は 2.0、1:10 併合は 0.1)。
+        期間内に分割が無い確認済み銘柄は空辞書 `{}`。
+    """
+    ticker_list = list(dict.fromkeys(str(t) for t in tickers))
+    if not ticker_list:
+        return {}
+
+    try:
+        import yfinance as yf
+    except Exception as e:
+        logger.warning(f"yfinance の読み込みに失敗しました: {e}")
+        return {t: None for t in ticker_list}
+
+    start_ts = _normalize_date(start) if start is not None else None
+    end_ts = _normalize_date(end) if end is not None else None
+
+    events: dict[str, dict[pd.Timestamp, float] | None] = {}
+    for ticker in ticker_list:
+        try:
+            ticker_obj = yf.Ticker(ticker)
+            raw = ticker_obj.splits
+            # yfinance は hide_exceptions=True 時に例外を握りつぶして空 Series と
+            # _price_history._last_error を残すことがあるため失敗として扱う
+            price_hist = getattr(ticker_obj, "_price_history", None)
+            last_err = getattr(price_hist, "_last_error", None)
+            if isinstance(last_err, str) and last_err:
+                logger.warning(f"分割イベントの取得に失敗しました ({ticker}): {last_err}")
+                events[ticker] = None
+                continue
+            if raw is None:
+                events[ticker] = None
+                continue
+            if not isinstance(raw, pd.Series):
+                raw = pd.Series(raw)
+            if raw.empty:
+                events[ticker] = {}
+                continue
+
+            ticker_splits: dict[pd.Timestamp, float] = {}
+            for dt, val in raw.items():
+                if pd.isna(val):
+                    continue
+                ratio = float(val)
+                if not np.isfinite(ratio) or ratio <= 0 or ratio == 1.0:
+                    continue
+                norm_dt = _normalize_date(dt)
+                if start_ts is not None and norm_dt < start_ts:
+                    continue
+                if end_ts is not None and norm_dt > end_ts:
+                    continue
+                ticker_splits[norm_dt] = ratio
+            events[ticker] = ticker_splits
+        except Exception as e:
+            logger.warning(f"分割イベントの取得に失敗しました ({ticker}): {e}")
+            events[ticker] = None
+    return events
+
+
+def _detect_split_multiplier(
+    step: float,
+    candidates: tuple[int, ...] = SPLIT_CANDIDATES,
+    tolerance: float = SPLIT_TOLERANCE,
+    extreme_ratio: float = SPLIT_RATIO,
+) -> float:
+    """前日比 step から分割/併合の整数比倍率を推定する。該当しなければ 1.0。
+
+    step / r - 1 は分割当日の実際の日次リターンに相当するため、
+    |step / r - 1| <= tolerance を満たす最も近い候補比 r を返す。
+    """
+    if not np.isfinite(step) or step <= 0:
+        return 1.0
+
+    best_r = None
+    best_err = float("inf")
+    for k in candidates:
+        for r in (float(k), 1.0 / k):
+            err = abs(step / r - 1.0)
+            if err <= tolerance and err < best_err:
+                best_err = err
+                best_r = r
+    if best_r is not None:
+        return best_r
+
+    if step >= extreme_ratio:
+        return float(max(2, round(step)))
+    if step <= 1.0 / extreme_ratio:
+        return 1.0 / float(max(2, round(1.0 / step)))
+    return 1.0
+
+
+def adjust_for_splits(
+    series: pd.Series,
+    ratio: float = SPLIT_RATIO,
+    candidates: tuple[int, ...] = SPLIT_CANDIDATES,
+    tolerance: float = SPLIT_TOLERANCE,
+    confirmed: dict | pd.Series | None = None,
+) -> pd.Series:
+    """未調整の株式分割/併合を補正し、過去側を遡って価格系列を連続化する。
+
+    yfinance の終値が分割/併合を反映しないまま記録されると、その日をまたぐ
     フォワードリターンが桁違いの値になり平均値を壊す
     (実例: SOXS 2026-07-15 に +889% の跳ね。トレンドSELLの10日平均が
-     -1.5% → -21.3% と 14 倍に歪んだ)。中央値は影響を受けないため、
-     歪みは平均値にのみ現れる = 発見しにくいバグだった。
+     -1.5% → -21.3% と 14 倍に歪んだ)。
+
+    引数:
+        confirmed: 確認済みの分割イベント ({日付: 分割比率} または pd.Series)。
+            比率は yfinance の `Ticker.splits` と同一規約 (新株数 / 旧株数:
+            2:1 分割は 2.0、1:10 併合は 0.1) で、分割日より前の終値を `1 / ratio`
+            倍する。`confirmed` が渡された場合 (空辞書 `{}` を含む) は確認済み
+            イベント **のみ** を補正し、ヒューリスティックは適用しない。
+            `None` の場合のみヒューリスティックにフォールバックする。
+
+    ヒューリスティック使用時 (`confirmed=None`) の注意:
+        前日比 step そのものを過去側へ乗算すると分割当日の実リターンが 0% に潰れるため、
+        一般的な分割比率 (2, 3, 4, 5, 10, 20 およびその逆数) に近い極端なギャップを
+        整数比に丸めて過去側へ乗算し、分割当日の残差 (実変動) を残す。
+        比較対象の前日終値が欠損をまたぐ (直前行が NaN、または日付間隔が
+        5 営業日超) 場合は分割と判定しない。
+
+        **誤検出リスク**: ヒューリスティックのみで判定する場合、許容誤差 ±10%
+        (`tolerance=0.10`) の範囲内に入る「分割を伴わない急落・急騰」
+        (例: `100 → 46` の -54% 下落や `100 → 54` の -46% 下落) を 2:1 分割と
+        誤認して -8% / +8% 等へ書き換えてしまうリスクがある。正確な計測には
+        `fetch_split_events()` 等から得た `confirmed` の受け渡しを推奨する。
     """
-    s = series.dropna()
-    if len(s) < 2:
+    if confirmed is not None:
+        if len(series) < 2 or series.notna().sum() < 2 or len(confirmed) == 0:
+            return series
+        dt_idx = _index_as_naive_dates(series.index)
+        if dt_idx is None:
+            return series
+        valid_dates = dt_idx[series.notna()]
+        first_ts = valid_dates.min()
+        last_ts = valid_dates.max()
+
+        factor = np.ones(len(series), dtype=float)
+        applied = False
+        for dt, raw_ratio in confirmed.items():
+            if pd.isna(raw_ratio):
+                continue
+            split_ratio = float(raw_ratio)
+            if not np.isfinite(split_ratio) or split_ratio <= 0 or split_ratio == 1.0:
+                continue
+            split_dt = _normalize_date(dt)
+            if first_ts < split_dt <= last_ts:
+                factor[dt_idx < split_dt] /= split_ratio
+                applied = True
+        if not applied:
+            return series
+        return series.mul(pd.Series(factor, index=series.index, dtype=float))
+
+    if len(series) < 2 or series.notna().sum() < 2:
         return series
 
-    step = s / s.shift(1)
-    is_split = (step >= ratio) | (step <= 1.0 / ratio)
-    if not is_split.any():
+    prev = series.shift(1)
+    step = series / prev
+    valid = series.notna() & prev.notna() & (series > 0) & (prev > 0) & np.isfinite(step)
+
+    dt_idx = _index_as_naive_dates(series.index)
+    if dt_idx is not None:
+        days = dt_idx.to_numpy(dtype="datetime64[D]")
+        bdays = np.busday_count(days[:-1], days[1:])
+        gap_ok = np.zeros(len(series), dtype=bool)
+        gap_ok[1:] = (bdays >= 0) & (bdays <= MAX_SPLIT_GAP_BDAYS)
+        valid = valid & gap_ok
+
+    if candidates:
+        min_k = min(candidates)
+        upper_bound = min(min_k * (1.0 - tolerance), ratio)
+        lower_bound = max((1.0 / min_k) * (1.0 + tolerance), 1.0 / ratio)
+    else:
+        upper_bound = ratio
+        lower_bound = 1.0 / ratio
+
+    suspect = valid & ((step >= upper_bound) | (step <= lower_bound))
+    if not suspect.any():
         return series
 
-    # factor[j] = j より後に起きた全分割の倍率の積
-    factor = step.where(is_split, 1.0)[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
-    return series.reindex(s.index).mul(factor).reindex(series.index)
+    step_vals = step.to_numpy(dtype=float)
+    mult_vals = np.ones(len(series), dtype=float)
+    for pos in np.flatnonzero(suspect.to_numpy()):
+        mult_vals[pos] = _detect_split_multiplier(
+            float(step_vals[pos]),
+            candidates=candidates,
+            tolerance=tolerance,
+            extreme_ratio=ratio,
+        )
+
+    if np.all(mult_vals == 1.0):
+        return series
+
+    # factor[j] = j より後に起きた全分割の整数倍率の積
+    mult = pd.Series(mult_vals, index=series.index, dtype=float)
+    factor = mult[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
+    return series.mul(factor)
 
 
-def _price_panel(hist: pd.DataFrame) -> pd.DataFrame:
+def _price_panel(hist: pd.DataFrame, split_events: dict | None = None) -> pd.DataFrame:
     """signal_date × ticker の終値パネル (分割補正済み)。
 
     戦略間で終値は同一なので任意の戦略の行から構築する。呼び出し前に
     hist["signal_date"] は pd.to_datetime 済みであること。
+    split_events を渡すと銘柄ごとの確認済み分割イベントで補正し、
+    該当銘柄の値が None (または未登録) の銘柄のみヒューリスティックを使う。
     """
-    return (hist.pivot_table(index="signal_date", columns="ticker", values="close", aggfunc="last")
-            .sort_index()
-            .apply(adjust_for_splits))
+    panel = (hist.pivot_table(index="signal_date", columns="ticker", values="close", aggfunc="last")
+             .sort_index())
+    if panel.empty:
+        return panel
+    if split_events is None:
+        return panel.apply(adjust_for_splits)
+    return panel.apply(lambda col: adjust_for_splits(col, confirmed=split_events.get(col.name)))
 
 
-def compute_base_rates(hist: pd.DataFrame, horizons=HORIZONS) -> dict:
-    """「何もせず全銘柄を単純保有した場合」のフォワードリターン (ベースレート)。
+def _load_ticker_class_config(config_path: Path = CONFIG_PATH) -> dict[str, str]:
+    """config.toml の [ticker_classes] を {ticker: ticker_class} 辞書として読み込む。"""
+    if not config_path.exists():
+        return {}
+    try:
+        with config_path.open("r", encoding="utf-8") as f:
+            cfg = toml.load(f)
+    except Exception as e:
+        logger.warning(f"config.toml の読み込みに失敗しました ({config_path}): {e}")
+        return {}
+    mapping: dict[str, str] = {}
+    for cls, tickers in cfg.get("ticker_classes", {}).items():
+        for t in tickers:
+            mapping[str(t)] = str(cls)
+    return mapping
 
-    シグナルの勝率は、同期間に銘柄をランダムに持っていただけでも上がる
-    確率を上回って初めて意味を持つ。この関数はその比較対象を計算する。
-    戻り値: {horizon: {"n": 観測数, "up_rate": 上昇した割合(%), "avg_pct": 平均リターン(%)}}
+
+def _resolve_ticker_classes(
+    hist: pd.DataFrame,
+    tickers,
+    config_path: Path = CONFIG_PATH,
+) -> dict[str, str]:
+    """各銘柄の代表 ticker_class を解決する (互換・補助用)。
+
+    hist 内の非欠損値を優先し、旧履歴等で NaN (または列なし) の銘柄は
+    config.toml の [ticker_classes] から補完する (未記載は plain)。
+    """
+    from_hist: dict[str, str] = {}
+    if "ticker_class" in hist.columns:
+        valid = hist[hist["ticker_class"].notna()].copy()
+        if not valid.empty:
+            valid["ticker_class"] = valid["ticker_class"].astype(str).str.strip()
+            valid = valid[valid["ticker_class"] != ""]
+            if not valid.empty:
+                if "signal_date" in valid.columns:
+                    valid = valid.sort_values("signal_date")
+                from_hist = valid.groupby("ticker")["ticker_class"].last().to_dict()
+
+    missing = [t for t in tickers if t not in from_hist]
+    cfg_map = _load_ticker_class_config(config_path) if missing else {}
+    return {
+        t: from_hist.get(t, cfg_map.get(t, TICKER_CLASS_PLAIN))
+        for t in tickers
+    }
+
+
+def _ticker_class_panel(
+    hist: pd.DataFrame,
+    index: pd.Index,
+    columns: pd.Index,
+    config_path: Path = CONFIG_PATH,
+) -> pd.DataFrame:
+    """signal_date × ticker の商品クラスパネルを構築する。
+
+    各 (signal_date, ticker) 行に記録された非欠損値を最優先し、
+    欠損セルのみ config.toml の [ticker_classes] で補完する (未記載は plain)。
+    これにより途中で商品クラスが変わった銘柄でも過去の明示値が後続値で上書きされない。
+    """
+    cls_panel = pd.DataFrame(np.nan, index=index, columns=columns, dtype=object)
+    if "ticker_class" in hist.columns:
+        raw = hist["ticker_class"]
+        is_valid = raw.notna()
+        if is_valid.any():
+            stripped = raw[is_valid].astype(str).str.strip()
+            stripped = stripped.where(stripped != "", np.nan)
+            valid_rows = pd.DataFrame({
+                "signal_date": hist.loc[is_valid, "signal_date"],
+                "ticker": hist.loc[is_valid, "ticker"],
+                "ticker_class": stripped,
+            }).dropna(subset=["ticker_class"])
+            if not valid_rows.empty:
+                pivoted = valid_rows.pivot_table(
+                    index="signal_date",
+                    columns="ticker",
+                    values="ticker_class",
+                    aggfunc="last",
+                )
+                cls_panel = pivoted.reindex(index=index, columns=columns)
+
+    if cls_panel.isna().any().any():
+        cfg_map = _load_ticker_class_config(config_path)
+        fallback = pd.Series(
+            {t: cfg_map.get(t, TICKER_CLASS_PLAIN) for t in columns},
+            index=columns,
+            dtype=object,
+        )
+        cls_panel = cls_panel.fillna(fallback)
+    return cls_panel
+
+
+def _summarize_forward_returns(vals: pd.Series) -> dict | None:
+    vals = vals.dropna()
+    if vals.empty:
+        return None
+    return {
+        "n": len(vals),
+        "up_rate": 100.0 * (vals > 0).mean(),
+        "down_rate": 100.0 * (vals < 0).mean(),
+        "avg_pct": 100.0 * vals.mean(),
+    }
+
+
+def compute_base_rates(
+    hist: pd.DataFrame,
+    horizons=HORIZONS,
+    split_events: dict | None = None,
+) -> dict:
+    """「何もせず単純保有した場合」のフォワードリターン (ベースレート)。
+
+    シグナルの勝率は、同期間に発火対象ユニバースを単純保有していただけの場合を
+    上回って初めて意味を持つ。全体に加えて、BUY許可群 (ticker_class != 'inverse_lev')
+    および SELL許可群 (ticker_class == 'inverse_lev') それぞれの単純保有リターンを返す。
+    各観測は (signal_date, ticker) ごとの記録クラスを優先し、欠損行のみ config.toml の
+    [ticker_classes] で補完したマスクで集計する。
+
+    戻り値:
+        {horizon: {
+            "n": 全体観測数, "up_rate": 全体上昇率(%), "down_rate": 全体下落率(%),
+            "avg_pct": 全体平均リターン(%),
+            "buy":  {"n": ..., "up_rate": ..., "down_rate": ..., "avg_pct": ...},
+            "sell": {"n": ..., "up_rate": ..., "down_rate": ..., "avg_pct": ...},
+        }}
     """
     if hist.empty:
         return {}
 
     hist = hist.copy()
     hist["signal_date"] = pd.to_datetime(hist["signal_date"])
-    panel = _price_panel(hist)
+    panel = _price_panel(hist, split_events=split_events)
+    cls_panel = _ticker_class_panel(hist, panel.index, panel.columns)
+    is_sell = cls_panel == TICKER_CLASS_INVERSE_LEV
+    is_buy = ~is_sell
 
     rates = {}
     for n in horizons:
         fwd = panel.shift(-n) / panel - 1
-        vals = fwd.stack().dropna()
-        if vals.empty:
+        overall = _summarize_forward_returns(fwd.stack())
+        if overall is None:
             continue
-        rates[n] = {
-            "n": len(vals),
-            "up_rate": 100.0 * (vals > 0).mean(),
-            "avg_pct": 100.0 * vals.mean(),
-        }
+        entry = dict(overall)
+        buy_base = _summarize_forward_returns(fwd.where(is_buy).stack())
+        if buy_base is not None:
+            entry["buy"] = buy_base
+        sell_base = _summarize_forward_returns(fwd.where(is_sell).stack())
+        if sell_base is not None:
+            entry["sell"] = sell_base
+        rates[n] = entry
     return rates
 
 
-def compute_onset_performance(hist: pd.DataFrame, horizons=HORIZONS) -> pd.DataFrame:
+def compute_onset_performance(
+    hist: pd.DataFrame,
+    horizons=HORIZONS,
+    split_events: dict | None = None,
+) -> pd.DataFrame:
     """新規シグナル発生ごとのフォワードリターンを計算する。
 
     戻り値: 1行 = 1つの新規シグナル発生。fwd_{n}d 列は営業日ベースの
@@ -271,7 +629,7 @@ def compute_onset_performance(hist: pd.DataFrame, horizons=HORIZONS) -> pd.DataF
     hist = hist.copy()
     hist["signal_date"] = pd.to_datetime(hist["signal_date"])
 
-    px = _price_panel(hist)
+    px = _price_panel(hist, split_events=split_events)
 
     onsets = []
     for (strategy, ticker), g in hist.groupby(["strategy", "ticker"]):
@@ -301,7 +659,11 @@ def compute_onset_performance(hist: pd.DataFrame, horizons=HORIZONS) -> pd.DataF
     return out.reset_index(drop=True)
 
 
-def compute_suppressed_performance(hist: pd.DataFrame, horizons=HORIZONS) -> pd.DataFrame:
+def compute_suppressed_performance(
+    hist: pd.DataFrame,
+    horizons=HORIZONS,
+    split_events: dict | None = None,
+) -> pd.DataFrame:
     """ゲートが抑制したシグナル (シャドー計測) のフォワードリターン。
 
     raw_signal (ゲート適用前) を正とみなして onset を取り、その時点の最終シグナル
@@ -317,7 +679,7 @@ def compute_suppressed_performance(hist: pd.DataFrame, horizons=HORIZONS) -> pd.
         return pd.DataFrame()
     shadow["actual_signal"] = shadow["signal"]
     shadow["signal"] = shadow["raw_signal"]
-    onsets = compute_onset_performance(shadow, horizons)
+    onsets = compute_onset_performance(shadow, horizons, split_events=split_events)
     if onsets.empty:
         return onsets
     return onsets[onsets["actual_signal"] != onsets["signal"]].reset_index(drop=True)
@@ -327,8 +689,13 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
     """戦略×シグナル×ホライズンごとの 件数 / 勝率 / 平均 / 中央値。
 
     base_rates (compute_base_rates の戻り値) を渡すと、同期間に何もせず
-    保有しただけの場合との差分 (エッジ) を追加で計算する。SELL は fwd_{n}d が
-    符号反転済み (下落が「勝ち」) のため、比較対象のベースレートも反転させる。
+    保有しただけの場合との差分 (エッジ) を追加で計算する。
+    BUY は BUY許可群 ("buy")、SELL は SELL許可群 ("sell") のベースレートを使用し、
+    対象群の基準が欠けている場合は全体基準へフォールバックせず NaN にする
+    (群キーを一切持たない旧形式 dict のみ全体基準を使う後方互換を維持)。
+    SELL は fwd_{n}d が符号反転済み (厳密な下落 `< 0` が「勝ち」) のため、
+    ベース勝率には `down_rate` (旧形式 dict で未定義時のみ `100 - up_rate`)、
+    ベース平均には `-avg_pct` を用いる。
     """
     if onsets.empty:
         return pd.DataFrame()
@@ -341,12 +708,21 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
             win_rate = 100.0 * (vals > 0).mean()
             avg_pct = 100.0 * vals.mean()
 
-            base = base_rates.get(n) if base_rates else None
+            horizon_base = base_rates.get(n) if base_rates else None
+            if horizon_base is None:
+                base = None
+            elif "buy" in horizon_base or "sell" in horizon_base:
+                group_key = "sell" if signal == "SELL" else "buy"
+                base = horizon_base.get(group_key)
+            else:
+                # 群キーを一切持たない旧形式 base_rates dict の後方互換
+                base = horizon_base
+
             if base is None:
                 base_win_rate = base_avg_pct = edge_win_rate = edge_avg_pct = np.nan
             else:
                 if signal == "SELL":
-                    base_win_rate = 100.0 - base["up_rate"]
+                    base_win_rate = base["down_rate"] if "down_rate" in base else 100.0 - base["up_rate"]
                     base_avg_pct = -base["avg_pct"]
                 else:
                     base_win_rate = base["up_rate"]
@@ -411,17 +787,28 @@ def summarize_by_version(onsets: pd.DataFrame, horizons=(5, 10)) -> pd.DataFrame
 # ---------------------------------------------------------------------------
 # レポート生成
 # ---------------------------------------------------------------------------
-def write_report(results_dir: Path = RESULTS_DIR_DEFAULT, recent_days: int = 30) -> Path | None:
+def write_report(
+    results_dir: Path = RESULTS_DIR_DEFAULT,
+    recent_days: int = 30,
+    split_events: dict | None = None,
+) -> Path | None:
     hist = load_history(results_dir)
     if hist.empty:
         logger.warning("履歴が空のためレポートをスキップ")
         return None
 
-    onsets = compute_onset_performance(hist)
-    base_rates = compute_base_rates(hist)
+    dates = pd.to_datetime(hist["signal_date"]).sort_values().unique()
+    if split_events is None:
+        split_events = fetch_split_events(
+            hist["ticker"].dropna().unique(),
+            start=dates[0],
+            end=dates[-1],
+        )
+
+    onsets = compute_onset_performance(hist, split_events=split_events)
+    base_rates = compute_base_rates(hist, split_events=split_events)
     summary = summarize(onsets, base_rates=base_rates)
 
-    dates = pd.to_datetime(hist["signal_date"]).sort_values().unique()
     lines: list[str] = []
     lines.append("=" * 72)
     lines.append("  シグナル実績レポート (新規シグナル発生ベース / 営業日換算)")
@@ -431,7 +818,7 @@ def write_report(results_dir: Path = RESULTS_DIR_DEFAULT, recent_days: int = 30)
     lines.append("")
     lines.append("※ SELL の勝率は「シグナル後に価格が下落した割合」")
     lines.append("※ 直近のシグナルはホライズン分の将来データが揃うまで集計対象外")
-    lines.append("※ ベース = 同期間・全銘柄の単純保有。エッジ(勝率差/平均差)がプラスで初めて価値がある")
+    lines.append("※ ベース = 同期間の単純保有 (BUY=非インバース群 / SELL=インバース群、該当群なし時は `-`)。エッジ(勝率差/平均差)がプラスで初めて価値がある")
 
     if summary.empty:
         lines.append("\n(集計可能な新規シグナルがまだありません)")
@@ -449,12 +836,19 @@ def write_report(results_dir: Path = RESULTS_DIR_DEFAULT, recent_days: int = 30)
             sub = summary[summary["strategy"] == strategy]
             for signal in ["BUY", "SELL"]:
                 for r in sub[sub["signal"] == signal].itertuples():
-                    if has_base and pd.notna(r.base_win_rate):
-                        lines.append(
-                            f"  {signal:<8} {r.horizon:>3}d {r.n:>4} {r.win_rate:>6.1f}% "
-                            f"{r.base_win_rate:>6.1f}% {r.edge_win_rate:>+6.1f}pt"
-                            f" {r.avg_pct:>+7.2f}% {r.edge_avg_pct:>+8.2f}pt"
-                        )
+                    if has_base:
+                        if pd.notna(r.base_win_rate):
+                            lines.append(
+                                f"  {signal:<8} {r.horizon:>3}d {r.n:>4} {r.win_rate:>6.1f}% "
+                                f"{r.base_win_rate:>6.1f}% {r.edge_win_rate:>+6.1f}pt"
+                                f" {r.avg_pct:>+7.2f}% {r.edge_avg_pct:>+8.2f}pt"
+                            )
+                        else:
+                            lines.append(
+                                f"  {signal:<8} {r.horizon:>3}d {r.n:>4} {r.win_rate:>6.1f}% "
+                                f"{'-':>7} {'-':>8}"
+                                f" {r.avg_pct:>+7.2f}% {'-':>10}"
+                            )
                     else:
                         lines.append(
                             f"  {signal:<8} {r.horizon:>3}d {r.n:>4} {r.win_rate:>6.1f}% "
@@ -478,7 +872,7 @@ def write_report(results_dir: Path = RESULTS_DIR_DEFAULT, recent_days: int = 30)
             )
 
     # シャドー計測: ゲートが実際に止めたシグナルのその後 (ゲートの妥当性検証)
-    suppressed = compute_suppressed_performance(hist)
+    suppressed = compute_suppressed_performance(hist, split_events=split_events)
     lines.append("\n【ゲートで抑制されたシグナルの成績】(シャドー計測)")
     lines.append("  ※ 勝率が低いほどゲートが正しく機能している (止めて正解だった割合 = 100% - 勝率)")
     sup_summary = summarize(suppressed) if not suppressed.empty else pd.DataFrame()

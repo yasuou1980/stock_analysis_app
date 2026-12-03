@@ -1,10 +1,82 @@
+import pandas as pd
 import streamlit as st
 import logging
 from datetime import datetime, timedelta
+import swing
+from backtester import backtest_strategy, calculate_indicators_and_signals
 from utils import save_settings, load_settings
-from optimizer_ui import run_optimization, auto_optimize_silent
+
+
+_cached_indicators = st.cache_data(calculate_indicators_and_signals)
+cached_backtest = st.cache_data(backtest_strategy)
+
+# --- サイドバーのプリセットとスライダー範囲 ---
+# スイングトレードのプリセットは swing.SIGNAL_PARAMS (スイング候補タブ・日次バッチが使う値) をそのまま
+# 参照する。二重管理すると個別分析タブと候補タブでシグナルが食い違う。
+# SIGNAL_PARAMS に無い adx_threshold は、指標計算側の既定値 (backtester: params.get('adx_threshold', 20)) と
+# 同じ 20 を明示する。pyramid_threshold はバックテスト専用でシグナルには影響しない。
+SWING_PRESET = "スイングトレード"
+
+PRESETS = {
+    SWING_PRESET: {
+        **swing.SIGNAL_PARAMS,
+        'adx_threshold': 20,
+        'pyramid_threshold': 0.06,
+    },
+    "長期投資": {
+        'short_window': 40, 'long_window': 200, 'rsi_period': 30, 'macd_fast': 30, 'macd_slow': 60, 'macd_signal': 15,
+        'bb_length': 20, 'bb_std': 2.0, 'stoch_k': 14, 'stoch_d': 3,
+        'dev_upper': 10, 'dev_lower': -10, 'rsi_upper': 70, 'rsi_lower': 30, 'stoch_upper': 80, 'stoch_lower': 20,
+        'adx_threshold': 22, 'score_smooth_period': 5, 'ema_slope_period': 8,
+        'pyramid_threshold': 0.08,
+    },
+}
+
+# キー: (表示名, 最小, 最大, 既定値)。プリセット値・既定値・最適化の導出値がすべて範囲内に収まること
+# (tests/test_phase4_ui.py で検証)。範囲外の値を slider に渡すと StreamlitAPIException になる。
+PARAMS_CONFIG = {
+    'short_window': ('短期SMA', 5, 50, 20),
+    'long_window': ('長期SMA', 25, 200, 40),
+    'rsi_period': ('RSI期間', 7, 30, 14),
+    'macd_fast': ('MACD短期', 5, 30, 12),
+    'macd_slow': ('MACD長期', 15, 70, 26),
+    'macd_signal': ('MACDシグナル', 5, 15, 9),
+    'bb_length': ('BB期間', 10, 50, 20),
+    'bb_std': ('BB標準偏差', 1.5, 3.0, 2.0),
+    'stoch_k': ('Stoch %K', 5, 20, 14),
+    'stoch_d': ('Stoch %D', 3, 10, 3),
+    'adx_threshold': ('ADX閾値', 15, 35, 20),
+    'score_smooth_period': ('スコア平滑化期間', 2, 7, 3),
+    'ema_slope_period': ('EMAスロープ期間', 3, 13, 5),
+    'dev_upper': ('乖離率 上限', 5, 25, 10),
+    'dev_lower': ('乖離率 下限', -25, -5, -10),
+    'rsi_upper': ('RSI 上限', 60, 80, 70),
+    'rsi_lower': ('RSI 下限', 20, 40, 30),
+    'stoch_upper': ('Stoch 上限', 70, 90, 80),
+    'stoch_lower': ('Stoch 下限', 10, 30, 20),
+}
+
+
+def clamp_to_range(value, min_val, max_val):
+    """スライダーの範囲内に収める。最適化の導出値や読み込んだ設定が範囲外でも画面を落とさない。"""
+    return min(max(value, min_val), max_val)
+
+
+def calculate_ui_signals(data_hash, data, params, strategy_type):
+    try:
+        return _cached_indicators(data_hash, data, params, strategy_type)
+    except (KeyError, ValueError) as e:
+        logging.getLogger(__name__).exception("指標計算のパラメータエラー")
+        st.error(f"指標計算中にパラメータエラーが発生しました: {e}")
+    except Exception as e:
+        logging.getLogger(__name__).exception("指標計算の予期しないエラー")
+        st.error(f"指標計算中に予期しないエラーが発生しました: {e}")
+    return pd.DataFrame()
+
 
 def setup_sidebar(TICKERS, PRESETS, params_config):
+    from optimizer_ui import auto_optimize_silent
+
     st.sidebar.title("設定")
 
     # --- Session State Initialization ---
@@ -46,18 +118,22 @@ def setup_sidebar(TICKERS, PRESETS, params_config):
     # --- 戦略銘柄選択時の自動最適化 ---
     # ticker / strategy / preset / 期間 が変わったときに限り自動で軽量最適化を実行し、
     # 結果を params に反映する。キャッシュにより同一条件の再実行は即時。
+    # スイングトレードのプリセットだけは対象外: 候補タブ (swing.SIGNAL_PARAMS 固定) と個別分析の
+    # シグナルを一致させるため、固定値のまま使う。最適化結果は「この設定を適用」での明示適用のみ。
     opt_key = (ticker_choice, strategy_type, preset_choice,
                start_date.isoformat(), end_date.isoformat())
     if st.session_state.get('_last_opt_key') != opt_key:
         base_params_for_opt = PRESETS[preset_choice].copy()
         # 自動最適化はあくまで補助機能。データ取得失敗や計算エラーで
         # アプリ全体が落ちないよう、失敗時はプリセット値のまま続行する。
+        optimized = None
         try:
-            with st.sidebar.spinner("🔍 自動最適化中..."):
-                optimized = auto_optimize_silent(
-                    ticker_choice, start_date.isoformat(), end_date.isoformat(),
-                    preset_choice, strategy_type, base_params_for_opt
-                )
+            if preset_choice != SWING_PRESET:
+                with st.sidebar.spinner("🔍 自動最適化中..."):
+                    optimized = auto_optimize_silent(
+                        ticker_choice, start_date.isoformat(), end_date.isoformat(),
+                        preset_choice, strategy_type, base_params_for_opt
+                    )
         except Exception as e:
             logging.getLogger(__name__).error(f"自動最適化に失敗しました ({ticker_choice}): {e}")
             optimized = None
@@ -86,6 +162,7 @@ def setup_sidebar(TICKERS, PRESETS, params_config):
     for key in visible_params:
         label, min_val, max_val, _ = params_config[key]
         current_val = st.session_state.params.get(key, PRESETS[st.session_state.preset_choice].get(key, _))
+        current_val = clamp_to_range(current_val, min_val, max_val)
         
         if isinstance(min_val, float) or isinstance(max_val, float) or isinstance(current_val, float):
              new_val = st.sidebar.slider(label, float(min_val), float(max_val), float(current_val))

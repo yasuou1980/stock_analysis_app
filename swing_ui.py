@@ -2,9 +2,8 @@
 
 計算は swing.py、ここは Streamlit の表示だけを担当する。
 """
-import hashlib
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -12,17 +11,16 @@ import streamlit as st
 
 import signal_tracker
 import swing
-from backtester import calculate_indicators_and_signals, resolve_ticker_class
-from data_loader import load_data
+from backtester import resolve_ticker_class
+from data_loader import finalized_through_date, load_data, us_eastern_now, us_eastern_today
+from ui_components import calculate_ui_signals
+from utils import cache_key
 
 logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = Path(__file__).parent
 POSITIONS_PATH = SCRIPT_DIR / swing.POSITIONS_FILE
 RESULTS_DIR = SCRIPT_DIR / "results"
-# 日次バッチ (batch_runner.py) と同じ取得期間。期間を変えると指数平滑系の指標が
-# わずかにずれ、日次レポートと画面でシグナルが食い違う
-LOOKBACK_DAYS = 365
 CLASS_LABELS = {"plain": "現物・ETF", "long_lev": "レバレッジ(ロング)", "inverse_lev": "レバレッジ(インバース)"}
 
 
@@ -54,33 +52,56 @@ def settings_inputs(config: dict) -> dict:
     return settings
 
 
-def _date_range():
-    end = datetime.now().date()
-    return (end - timedelta(days=LOOKBACK_DAYS)).isoformat(), end.isoformat()
+def _date_range(config: dict, now=None):
+    """日次バッチ (batch_runner.py) と同じ取得期間・終了日の基準 (米国東部時間の今日)。
+    期間を変えると指数平滑系の指標がわずかにずれ、日次レポートと画面でシグナルが食い違う。"""
+    lookback = int(config.get("batch", {}).get("lookback_days", 730))
+    end = us_eastern_today(now)
+    return (end - timedelta(days=lookback)).isoformat(), end.isoformat()
 
 
-def load_universe(tickers: list[str], config: dict):
-    """全銘柄の価格とシグナルを計算する。戻り値: (prices, frames, 取得失敗銘柄)。"""
-    start, end = _date_range()
+@st.cache_data(ttl=3600, show_spinner="監視銘柄のデータを取得・計算中...")
+def _load_universe(tickers: tuple, start: str, end: str, ticker_classes: tuple, finalized_through: str):
+    """全銘柄の価格とシグナルを計算する (1 時間キャッシュ)。
+
+    引数はキャッシュキーなので、結果に影響する値 (銘柄・期間・商品クラス・確定対象日) をすべて明示的に受け取る。
+    確定対象日 (ET で 16:15 以降なら当日、前なら前日) を含めるのは、16:15 ET をまたいだ再描画で
+    確定した当日足を取り直すため。全銘柄で同じ確定対象日を使う。
+    config 全体を渡すと無関係な設定 (資金など) の変更でもキャッシュが外れる。
+    """
+    class_config = {"ticker_classes": {cls: list(members) for cls, members in ticker_classes}}
     prices, frames, failed = {}, {}, []
-    progress = st.progress(0.0, text="監視銘柄のデータを取得中...")
-    for i, ticker in enumerate(tickers):
-        progress.progress((i + 1) / len(tickers), text=f"取得・計算中: {ticker} ({i + 1}/{len(tickers)})")
-        raw = load_data(ticker, start, end)
+    for ticker in tickers:
+        raw = load_data(ticker, start, end, finalized_through=finalized_through)
         if raw is None or raw.empty:
             failed.append(ticker)
             continue
         prices[ticker] = raw
-        params = {**swing.SIGNAL_PARAMS, "ticker_class": resolve_ticker_class(ticker, config)}
+        params = {**swing.SIGNAL_PARAMS, "ticker_class": resolve_ticker_class(ticker, class_config)}
         for strategy in swing.SWING_STRATEGIES:
             # 1 銘柄の計算エラーで画面全体を落とさない
             try:
-                key = hashlib.sha256((str(raw.values.tobytes()) + str(params) + strategy).encode()).hexdigest()
-                frames[(ticker, strategy)] = calculate_indicators_and_signals(key, raw, params, strategy)
+                frames[(ticker, strategy)] = calculate_ui_signals(cache_key(raw, params, strategy), raw, params, strategy)
             except Exception as e:
                 logger.error(f"シグナル計算に失敗しました ({ticker}/{strategy}): {e}")
-    progress.empty()
     return prices, frames, failed
+
+
+def load_universe(tickers: list[str], config: dict):
+    """全銘柄の価格とシグナルを返す。戻り値: (prices, frames, 取得失敗銘柄)。
+
+    サイドバー操作などの再描画のたびに全銘柄を計算し直さないよう、結果は _load_universe が
+    キャッシュする。ただし取得に失敗した銘柄があるときは、一時的なエラー (レート制限など) の結果を
+    1 時間抱え込まないようキャッシュを捨て、次の再描画で取得し直す。
+    """
+    now = us_eastern_now()  # 取得開始時点の時刻を一度だけ決め、期間と確定対象日の両方に使う
+    start, end = _date_range(config, now)
+    cutoff = finalized_through_date(now).isoformat()
+    classes = tuple((cls, tuple(members)) for cls, members in config.get("ticker_classes", {}).items())
+    result = _load_universe(tuple(tickers), start, end, classes, cutoff)
+    if result[2]:
+        _load_universe.clear()
+    return result
 
 
 @st.cache_data(show_spinner=False)
@@ -201,7 +222,8 @@ def render_candidates(config: dict, settings: dict, prices: dict, frames: dict, 
         st.warning(
             "押し目候補は、設計時に見ていない期間 (2026-09-03〜) で 10日後の成績が大きくマイナスでした "
             "(29件、10月の相場全体の下落に一斉に巻き込まれた)。記録は続けていますが、売買の判断には使わないでください。"
-            "12/1 の答え合わせで扱いを見直します。")
+            "2026-12-01 の答え合わせは判定対象の件数が足りず判断できなかったため、この扱いを続けます "
+            "(次回の判定は 2027-01-12)。")
         st.dataframe(pd.DataFrame([{
             "銘柄": r["ticker"], "戦略": r["strategy"],
             "状態": "新規" if r["streak"] == 1 else f"継続 {r['streak']}日目",
@@ -258,7 +280,7 @@ def render_positions(config: dict, settings: dict, prices: dict):
     saved = swing.load_positions(POSITIONS_PATH)
 
     if not saved.empty:
-        start, end = _date_range()
+        start, end = _date_range(config)
         results = []
         for pos in saved.to_dict("records"):
             raw = prices.get(pos["ticker"])

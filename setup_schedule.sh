@@ -9,8 +9,10 @@ LABEL="com.stockanalysis.daily"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# venv があればそちらを優先、なければ system python3 を使用
-if [[ -f "${SCRIPT_DIR}/venv/bin/python3" ]]; then
+# venv があればそちらを優先 (.venv → venv の順)、なければ system python3 を使用
+if [[ -f "${SCRIPT_DIR}/.venv/bin/python3" ]]; then
+  PYTHON_BIN="${SCRIPT_DIR}/.venv/bin/python3"
+elif [[ -f "${SCRIPT_DIR}/venv/bin/python3" ]]; then
   PYTHON_BIN="${SCRIPT_DIR}/venv/bin/python3"
 else
   PYTHON_BIN="$(which python3)"
@@ -65,7 +67,8 @@ cat > "$PLIST_PATH" <<EOF
     <integer>${RUN_MINUTE}</integer>
   </dict>
 
-  <!-- PC がスリープ中だった場合、起動後に即実行する -->
+  <!-- 定時実行のみ。ロード (ログイン・登録) 時には実行しない。
+       スリープ中に定時を過ぎた場合、launchd は復帰時に 1 回実行する -->
   <key>RunAtLoad</key>
   <false/>
 

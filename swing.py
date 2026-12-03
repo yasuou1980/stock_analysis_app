@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from backtester import atr_series
+
 # 日次バッチ・バックフィル・アプリの候補一覧で共通のシグナル計算パラメータ。
 # 実績レポート (results/performance_report.txt) はこの設定のシグナルを計測している
 SIGNAL_PARAMS = {
@@ -38,7 +40,8 @@ SWING_STRATEGIES = ["トレンドフォロー", "逆張り", "押し目候補"]
 # 売買プランを付けない「参考・未検証」の戦略。押し目候補は設計時に見ていない期間
 # (2026-09-03〜) で 10日超過 -10.6pt (29件、実質2エピソード) と大きく負けたため、
 # 2026-11-11 のユーザー決定で「記録は続け、売買の判断には使わない」扱いにした
-# (docs/signal_accuracy_2026-07.md)。12/1 の事前登録の答え合わせで扱いを見直す
+# (docs/signal_accuracy_2026-07.md)。2026-12-01 の事前登録の答え合わせでは、判定対象 (11-09 以降の
+# 10日確定分) が 0 件で「まだ判断できない」だったため、この扱いを継続し 2027-01-12 に再判定する
 REFERENCE_ONLY_STRATEGIES = frozenset({"押し目候補"})
 
 DEFAULT_SETTINGS = {
@@ -65,17 +68,6 @@ def swing_settings(config: dict | None) -> dict:
         if key in merged:
             merged[key] = type(DEFAULT_SETTINGS[key])(value)
     return merged
-
-
-def atr_series(data: pd.DataFrame, length: int = 14) -> pd.Series:
-    """ATR (Wilder)。backtester._atr と同じ式 (あちらは Streamlit を import するため再実装)。"""
-    prev_close = data["close"].shift(1)
-    true_range = pd.concat([
-        data["high"] - data["low"],
-        (data["high"] - prev_close).abs(),
-        (data["low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return true_range.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
 
 
 def buy_streak(signals: pd.Series) -> int:

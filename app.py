@@ -1,11 +1,10 @@
 import streamlit as st
 import pandas as pd
 import logging
-import hashlib
-from utils import load_config, validate_date_range, validate_data_quality
+from utils import cache_key, load_config, validate_date_range, validate_data_quality
 from data_loader import load_data
-from ui_components import setup_sidebar
-from backtester import calculate_indicators_and_signals, backtest_strategy, calculate_performance_metrics, calculate_trade_metrics, resolve_ticker_class
+from ui_components import PARAMS_CONFIG, PRESETS, cached_backtest, calculate_ui_signals, setup_sidebar
+from backtester import calculate_performance_metrics, calculate_trade_metrics, resolve_ticker_class
 from plotting import plot_performance
 import swing_ui
 
@@ -21,45 +20,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 def main():
     config = load_config()
     TICKERS = config.get('tickers', {}).get('default_tickers', ["SOXL", "SOXS", "NVDA", "AMD", "TSM"])
-    PRESETS = {
-        "スイングトレード": {
-            'short_window': 10, 'long_window': 50, 'rsi_period': 10, 'macd_fast': 10, 'macd_slow': 20, 'macd_signal': 7,
-            'bb_length': 20, 'bb_std': 2.0, 'stoch_k': 14, 'stoch_d': 3,
-            'dev_upper': 10, 'dev_lower': -10, 'rsi_upper': 70, 'rsi_lower': 30, 'stoch_upper': 80, 'stoch_lower': 20,
-            'adx_threshold': 18, 'score_smooth_period': 3, 'ema_slope_period': 5,
-            'pyramid_threshold': 0.06
-        },
-        "長期投資": {
-            'short_window': 40, 'long_window': 200, 'rsi_period': 30, 'macd_fast': 30, 'macd_slow': 60, 'macd_signal': 15,
-            'bb_length': 20, 'bb_std': 2.0, 'stoch_k': 14, 'stoch_d': 3,
-            'dev_upper': 10, 'dev_lower': -10, 'rsi_upper': 70, 'rsi_lower': 30, 'stoch_upper': 80, 'stoch_lower': 20,
-            'adx_threshold': 22, 'score_smooth_period': 5, 'ema_slope_period': 8,
-            'pyramid_threshold': 0.08
-        }
-    }
-    params_config = {
-        'short_window': ('短期SMA', 5, 50, 20),
-        'long_window': ('長期SMA', 55, 200, 50),
-        'rsi_period': ('RSI期間', 7, 30, 14),
-        'macd_fast': ('MACD短期', 5, 25, 12),
-        'macd_slow': ('MACD長期', 26, 50, 26),
-        'macd_signal': ('MACDシグナル', 5, 15, 9),
-        'bb_length': ('BB期間', 10, 50, 20),
-        'bb_std': ('BB標準偏差', 1.5, 3.0, 2.0),
-        'stoch_k': ('Stoch %K', 5, 20, 14),
-        'stoch_d': ('Stoch %D', 3, 10, 3),
-        'adx_threshold': ('ADX閾値', 15, 35, 20),
-        'score_smooth_period': ('スコア平滑化期間', 2, 7, 3),
-        'ema_slope_period': ('EMAスロープ期間', 3, 13, 5),
-        'dev_upper': ('乖離率 上限', 5, 25, 10),
-        'dev_lower': ('乖離率 下限', -25, -5, -10),
-        'rsi_upper': ('RSI 上限', 60, 80, 70),
-        'rsi_lower': ('RSI 下限', 20, 40, 30),
-        'stoch_upper': ('Stoch 上限', 70, 90, 80),
-        'stoch_lower': ('Stoch 下限', 10, 30, 20)
-    }
-
-    ticker, start_date, end_date, params, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, run_optimization_clicked = setup_sidebar(TICKERS, PRESETS, params_config)
+    ticker, start_date, end_date, params, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, run_optimization_clicked = setup_sidebar(TICKERS, PRESETS, PARAMS_CONFIG)
 
     # 商品クラス (config.toml [ticker_classes]) をシグナル計算に渡す
     params = {**params, 'ticker_class': resolve_ticker_class(ticker, config)}
@@ -93,6 +54,13 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
 
     st.title(f"🏆 プロフェッショナル株式戦略分析: {ticker}")
 
+    # 前回の最適化結果と適用ボタン (適用ボタンの押下は最適化ボタンの押下とは別の再実行で処理される)
+    from optimizer_ui import get_matching_result, render_optimization_result
+    preset_choice = st.session_state.preset_choice
+    if get_matching_result(ticker, strategy_type, start_date, end_date, preset_choice):
+        with st.expander("🏆 前回の最適化結果", expanded=True):
+            render_optimization_result(ticker, strategy_type, start_date, end_date, preset_choice)
+
     if not validate_date_range(start_date, end_date): 
         st.stop()
 
@@ -109,8 +77,8 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
                 st.warning(issue)
 
     with st.spinner('テクニカル指標を計算中...'):
-        data_hash = hashlib.sha256((str(raw_data.values.tobytes()) + str(params) + strategy_type).encode()).hexdigest()
-        data = calculate_indicators_and_signals(data_hash, raw_data, params, strategy_type)
+        data_hash = cache_key(raw_data, params, strategy_type)
+        data = calculate_ui_signals(data_hash, raw_data, params, strategy_type)
 
     if data.empty: 
         st.error("分析可能なデータがありません。期間やパラメータを調整してください。")
@@ -118,8 +86,8 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
 
     with st.spinner('バックテストを実行中...'):
         pyramid_thr = float(params.get('pyramid_threshold', 0.10))
-        results_hash = hashlib.sha256((str(data.values.tobytes()) + str(initial_capital) + str(commission_rate) + str(slippage) + position_sizing_strategy + str(ps_params) + strategy_type + str(pyramid_thr)).encode()).hexdigest()
-        results = backtest_strategy(results_hash, data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
+        results_hash = cache_key(data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
+        results = cached_backtest(results_hash, data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
         metrics = calculate_performance_metrics(results['portfolio_values'], results['dates'])
 
     if metrics:
@@ -156,6 +124,13 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
                     col4.warning("改善余地あり")
                 else:
                     col4.error("損失超過")
+
+                if 'total_pnl' in trade_metrics:
+                    st.caption(
+                        "取引数・勝率・PF は「新規買い〜全決済」を 1 取引とした集計です (買い増し・部分利確を含む。"
+                        f"手数料・スリッページ込みの確定損益合計 ${trade_metrics['total_pnl']:,.2f})。"
+                        + (f"期間末に保有中の {trade_metrics['open_trades']} 件は含みません。" if trade_metrics.get('open_trades') else "")
+                    )
 
                 st.markdown("##### 損益詳細")
                 col1, col2, col3, col4 = st.columns(4)

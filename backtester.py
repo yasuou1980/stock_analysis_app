@@ -711,9 +711,32 @@ def calculate_position_size(price, volatility, portfolio_value, strategy, params
     return 0
 
 
-def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type="トレンドフォロー", pyramid_threshold=0.10):
-    """バックテストを実行する。data_hash は既存呼び出しとの互換用。"""
+EXECUTION_MODES = ("close", "next_open")
+
+
+def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type="トレンドフォロー", pyramid_threshold=0.10, execution_mode="close"):
+    """バックテストを実行する。data_hash は既存呼び出しとの互換用。
+
+    各トレードには trade_id を付ける。新規 BUY ごとに採番し、ポジションが 0 に戻るまで
+    PYRAMID_ADD / PARTIAL_TAKE_PROFIT / 全決済も同じ ID になる (calculate_trade_metrics が
+    ラウンドトリップ単位の損益を出すためのキー)。
+
+    execution_mode:
+      "close"     シグナル当日の終値で約定し、損切り・トレーリングも終値で判定する (従来どおり)。
+      "next_open" シグナルの翌バー始値で買い (買い増しも同様)、損切り・トレーリングは当日の
+                  安値で判定する (窓を開けて下で寄った日は始値で約定)。swing.simulate_plan と
+                  同じ前提。シグナルによる利確・手仕舞い (SELL / TAKE_PROFIT / 部分利確 /
+                  時間切れ) は従来どおり当日終値。ATR・ボラティリティはシグナル確定バーの値を使う。
+    """
+    if execution_mode not in EXECUTION_MODES:
+        raise ValueError(f"execution_mode は {EXECUTION_MODES} のいずれかです: {execution_mode!r}")
+    next_open = execution_mode == "next_open"
+    if next_open and not {'open', 'low'} <= set(_data.columns):
+        raise ValueError("execution_mode='next_open' には open / low 列が必要です")
+
     portfolio = {'cash': initial_capital, 'shares': 0}
+    trade_id = 0
+    pending_signal = None  # next_open: シグナルが出たバーの行。次のバー始値で約定する
     portfolio_values = []
     trades = []
     current_entry_price = 0
@@ -736,54 +759,122 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
     _adx_col_bt = next((c for c in _data.columns if isinstance(c, str) and c.startswith('ADX')), None)
     _has_ema_slope = 'ema_slope' in _data.columns
 
+    def _bar_mode_of(r):
+        if strategy_type == "レジーム切替":
+            return r.get('regime', 'TREND')
+        return 'COUNTER' if strategy_type == "逆張り" else 'TREND'
+
+    def _attempt_buy(i, base_price, sig, pv):
+        """新規エントリー、または建玉があれば条件を満たす場合の買い増し。
+
+        base_price: 約定の基準価格 (close モードは終値、next_open モードは始値)。
+        sig: ATR・ボラティリティ等を読むシグナル確定バーの行。pv: サイジング用の評価額。
+        """
+        nonlocal current_entry_price, stop_loss_price, trailing_stop_price, highest_price_since_entry
+        nonlocal pyramid_count, hold_days, partial_taken, entry_atr, exit_target_price, trade_id
+        if portfolio['shares'] == 0:
+            buy_price = base_price * (1 + slippage)
+            shares_to_buy = calculate_position_size(buy_price, sig['volatility'], pv, position_sizing_strategy, ps_params)
+            cost = shares_to_buy * buy_price * (1 + commission_rate)
+            if shares_to_buy > 0 and portfolio['cash'] >= cost:
+                portfolio.update({'shares': shares_to_buy, 'cash': portfolio['cash'] - cost})
+                current_entry_price = buy_price
+                highest_price_since_entry = buy_price
+                current_atr = sig.get('atr', 0)
+                entry_atr = current_atr if current_atr > 0 else buy_price * 0.02
+                partial_taken = False
+                hold_days = 0
+                if current_atr > 0:
+                    stop_loss_price = buy_price - current_atr * stop_loss_atr_mult
+                    trailing_stop_price = buy_price - current_atr * trailing_atr_mult
+                else:
+                    stop_loss_price = buy_price * 0.95
+                    trailing_stop_price = buy_price * 0.92
+                pyramid_count = 0
+                bb_mid = sig.get('bbm', 0.0)
+                exit_target_price = float(bb_mid) if _bar_mode_of(sig) == 'COUNTER' and pd.notna(bb_mid) else 0.0
+                trade_id += 1
+                trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'BUY', 'exit_reason': None,
+                               'shares': shares_to_buy, 'price': buy_price, 'value': cost,
+                               'pnl_pct': None, 'hold_days': None})
+        elif pyramid_count < max_pyramid_count:
+            pnl_pct = (base_price - current_entry_price) / current_entry_price
+            if pnl_pct >= pyramid_threshold:
+                buy_price = base_price * (1 + slippage)
+                shares_to_add = calculate_position_size(buy_price, sig['volatility'], pv, position_sizing_strategy, ps_params) * 0.5
+                cost = shares_to_add * buy_price * (1 + commission_rate)
+                if shares_to_add > 0 and portfolio['cash'] >= cost:
+                    total_shares = portfolio['shares'] + shares_to_add
+                    current_entry_price = (portfolio['shares'] * current_entry_price + shares_to_add * buy_price) / total_shares
+                    portfolio.update({'shares': total_shares, 'cash': portfolio['cash'] - cost})
+                    pyramid_count += 1
+                    trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'PYRAMID_ADD', 'exit_reason': None,
+                                   'shares': shares_to_add, 'price': buy_price, 'value': cost,
+                                   'pnl_pct': None, 'hold_days': None})
+
     for i in range(len(_data)):
         row = _data.iloc[i]
+        # next_open: 前バーで出たシグナルを今バーの始値で約定する (損切り判定より先)
+        if pending_signal is not None:
+            open_price = row['open']
+            _attempt_buy(i, open_price, pending_signal, portfolio['cash'] + portfolio['shares'] * open_price)
+            pending_signal = None
         current_portfolio_value = portfolio['cash'] + (portfolio['shares'] * row['close'])
         portfolio_values.append(current_portfolio_value)
 
         if portfolio['shares'] > 0:
             hold_days += 1
 
-        if strategy_type == "レジーム切替":
-            bar_mode = row.get('regime', 'TREND')
-        elif strategy_type == "逆張り":
-            bar_mode = 'COUNTER'
-        else:
-            bar_mode = 'TREND'
+        bar_mode = _bar_mode_of(row)
 
         # --- ATRベースの動的損切り ---
         if portfolio['shares'] > 0 and current_entry_price > 0:
-            highest_price_since_entry = max(highest_price_since_entry, row['close'])
-            current_atr = row.get('atr', 0)
-            pnl_pct_now = (row['close'] - current_entry_price) / current_entry_price
-
-            if current_atr > 0:
-                # トレイリング幅を緩めて「勝ち馬を走らせる」
-                # +20% 超 & RSI 過熱: 2.2 (旧 1.8) / +10% 超: 2.8 (旧 2.2) / それ以下: 3.0
-                if pnl_pct_now > 0.20 and row.get('rsi', 0) > 70:
-                    dynamic_trailing_mult = 2.2
-                elif pnl_pct_now > 0.10:
-                    dynamic_trailing_mult = 2.8
-                else:
-                    dynamic_trailing_mult = trailing_atr_mult
-                new_trailing = highest_price_since_entry - current_atr * dynamic_trailing_mult
-                trailing_stop_price = max(trailing_stop_price, new_trailing)
-
             triggered = False
             stop_action = 'STOP_LOSS'
             exit_reason_stop = 'stop'
-            if stop_loss_price > 0 and row['close'] <= stop_loss_price:
-                triggered = True
-            elif trailing_stop_price > 0 and row['close'] <= trailing_stop_price:
-                triggered = True
-                stop_action = 'TRAILING_STOP'
-                exit_reason_stop = 'trail'
+            stop_fill = row['close']
+            if next_open:
+                # 前バーまでに決まった損切り水準に今バーの安値が届いたか。窓を開けて下で寄れば始値で約定
+                if stop_loss_price > 0 and row['low'] <= stop_loss_price:
+                    triggered = True
+                    stop_fill = min(row['open'], stop_loss_price)
+                elif trailing_stop_price > 0 and row['low'] <= trailing_stop_price:
+                    triggered = True
+                    stop_action = 'TRAILING_STOP'
+                    exit_reason_stop = 'trail'
+                    stop_fill = min(row['open'], trailing_stop_price)
+
+            if not triggered:
+                highest_price_since_entry = max(highest_price_since_entry, row['close'])
+                current_atr = row.get('atr', 0)
+                pnl_pct_now = (row['close'] - current_entry_price) / current_entry_price
+
+                if current_atr > 0:
+                    # トレイリング幅を緩めて「勝ち馬を走らせる」
+                    # +20% 超 & RSI 過熱: 2.2 (旧 1.8) / +10% 超: 2.8 (旧 2.2) / それ以下: 3.0
+                    if pnl_pct_now > 0.20 and row.get('rsi', 0) > 70:
+                        dynamic_trailing_mult = 2.2
+                    elif pnl_pct_now > 0.10:
+                        dynamic_trailing_mult = 2.8
+                    else:
+                        dynamic_trailing_mult = trailing_atr_mult
+                    new_trailing = highest_price_since_entry - current_atr * dynamic_trailing_mult
+                    trailing_stop_price = max(trailing_stop_price, new_trailing)
+
+                if next_open:
+                    pass  # 損切り判定は上の安値判定のみ。今バーで更新した水準は次バーから効く
+                elif stop_loss_price > 0 and row['close'] <= stop_loss_price:
+                    triggered = True
+                elif trailing_stop_price > 0 and row['close'] <= trailing_stop_price:
+                    triggered = True
+                    stop_action = 'TRAILING_STOP'
+                    exit_reason_stop = 'trail'
 
             if triggered:
-                sell_price = row['close'] * (1 - slippage)
+                sell_price = stop_fill * (1 - slippage)
                 revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
                 pnl_exit = (sell_price - current_entry_price) / current_entry_price
-                trades.append({'date': _data.index[i], 'action': stop_action, 'exit_reason': exit_reason_stop,
+                trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': stop_action, 'exit_reason': exit_reason_stop,
                                'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                'pnl_pct': round(pnl_exit * 100, 2), 'hold_days': hold_days})
                 portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -794,50 +885,16 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
 
         # --- エントリーロジック ---
         if row['composite_signal'] == "BUY":
-            if portfolio['shares'] == 0:
-                buy_price = row['close'] * (1 + slippage)
-                shares_to_buy = calculate_position_size(buy_price, row['volatility'], current_portfolio_value, position_sizing_strategy, ps_params)
-                cost = shares_to_buy * buy_price * (1 + commission_rate)
-                if shares_to_buy > 0 and portfolio['cash'] >= cost:
-                    portfolio.update({'shares': shares_to_buy, 'cash': portfolio['cash'] - cost})
-                    current_entry_price = buy_price
-                    highest_price_since_entry = buy_price
-                    current_atr = row.get('atr', 0)
-                    entry_atr = current_atr if current_atr > 0 else buy_price * 0.02
-                    partial_taken = False
-                    hold_days = 0
-                    if current_atr > 0:
-                        stop_loss_price = buy_price - current_atr * stop_loss_atr_mult
-                        trailing_stop_price = buy_price - current_atr * trailing_atr_mult
-                    else:
-                        stop_loss_price = buy_price * 0.95
-                        trailing_stop_price = buy_price * 0.92
-                    pyramid_count = 0
-                    bb_mid = row.get('bbm', 0.0)
-                    exit_target_price = float(bb_mid) if bar_mode == 'COUNTER' and pd.notna(bb_mid) else 0.0
-                    trades.append({'date': _data.index[i], 'action': 'BUY', 'exit_reason': None,
-                                   'shares': shares_to_buy, 'price': buy_price, 'value': cost,
-                                   'pnl_pct': None, 'hold_days': None})
-            elif pyramid_count < max_pyramid_count:
-                pnl_pct = (row['close'] - current_entry_price) / current_entry_price
-                if pnl_pct >= pyramid_threshold:
-                    buy_price = row['close'] * (1 + slippage)
-                    shares_to_add = calculate_position_size(buy_price, row['volatility'], current_portfolio_value, position_sizing_strategy, ps_params) * 0.5
-                    cost = shares_to_add * buy_price * (1 + commission_rate)
-                    if shares_to_add > 0 and portfolio['cash'] >= cost:
-                        total_shares = portfolio['shares'] + shares_to_add
-                        current_entry_price = (portfolio['shares'] * current_entry_price + shares_to_add * buy_price) / total_shares
-                        portfolio.update({'shares': total_shares, 'cash': portfolio['cash'] - cost})
-                        pyramid_count += 1
-                        trades.append({'date': _data.index[i], 'action': 'PYRAMID_ADD', 'exit_reason': None,
-                                       'shares': shares_to_add, 'price': buy_price, 'value': cost,
-                                       'pnl_pct': None, 'hold_days': None})
+            if next_open:
+                pending_signal = row  # 次バーの始値で約定 (新規 / 買い増しの判定もそのとき行う)
+            else:
+                _attempt_buy(i, row['close'], row, current_portfolio_value)
 
         elif row['composite_signal'] == "SELL" and portfolio['shares'] > 0:
             pnl_pct = (row['close'] - current_entry_price) / current_entry_price if current_entry_price > 0 else 0
             sell_price = row['close'] * (1 - slippage)
             revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-            trades.append({'date': _data.index[i], 'action': 'SELL', 'exit_reason': 'signal',
+            trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'SELL', 'exit_reason': 'signal',
                            'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                            'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
             portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -854,7 +911,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                 if exit_target_price > 0 and row['close'] >= exit_target_price and pnl_pct > 0.005:
                     sell_price = row['close'] * (1 - slippage)
                     revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                    trades.append({'date': _data.index[i], 'action': 'TAKE_PROFIT', 'exit_reason': 'target',
+                    trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'TAKE_PROFIT', 'exit_reason': 'target',
                                    'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                    'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                     portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -868,7 +925,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                     if c_exit >= 3.5 and pnl_pct > 0.01:
                         sell_price = row['close'] * (1 - slippage)
                         revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                        trades.append({'date': _data.index[i], 'action': 'TAKE_PROFIT', 'exit_reason': 'signal',
+                        trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'TAKE_PROFIT', 'exit_reason': 'signal',
                                        'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                        'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                         portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -879,7 +936,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                         shares_to_sell = portfolio['shares'] / 2.0
                         sell_price = row['close'] * (1 - slippage)
                         revenue = shares_to_sell * sell_price * (1 - commission_rate)
-                        trades.append({'date': _data.index[i], 'action': 'PARTIAL_TAKE_PROFIT', 'exit_reason': 'partial',
+                        trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'PARTIAL_TAKE_PROFIT', 'exit_reason': 'partial',
                                        'shares': shares_to_sell, 'price': sell_price, 'value': revenue,
                                        'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                         portfolio.update({'shares': portfolio['shares'] - shares_to_sell, 'cash': portfolio['cash'] + revenue})
@@ -889,7 +946,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                     elif hold_days >= time_stop_days_c and pnl_pct < 0:
                         sell_price = row['close'] * (1 - slippage)
                         revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                        trades.append({'date': _data.index[i], 'action': 'SELL', 'exit_reason': 'time',
+                        trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'SELL', 'exit_reason': 'time',
                                        'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                        'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                         portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -899,7 +956,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                 elif hold_days >= time_stop_days_c and pnl_pct < 0:
                     sell_price = row['close'] * (1 - slippage)
                     revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                    trades.append({'date': _data.index[i], 'action': 'SELL', 'exit_reason': 'time',
+                    trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'SELL', 'exit_reason': 'time',
                                    'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                    'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                     portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -931,7 +988,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                 if not exited and pnl_pct > 0.08 and 'ema21' in _data.columns and row['close'] < row['ema21']:
                     sell_price = row['close'] * (1 - slippage)
                     revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                    trades.append({'date': _data.index[i], 'action': 'SELL', 'exit_reason': 'structure',
+                    trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'SELL', 'exit_reason': 'structure',
                                    'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                    'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                     portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -945,7 +1002,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                     shares_to_sell = portfolio['shares'] / 2.0
                     sell_price = row['close'] * (1 - slippage)
                     revenue = shares_to_sell * sell_price * (1 - commission_rate)
-                    trades.append({'date': _data.index[i], 'action': 'PARTIAL_TAKE_PROFIT', 'exit_reason': 'partial',
+                    trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'PARTIAL_TAKE_PROFIT', 'exit_reason': 'partial',
                                    'shares': shares_to_sell, 'price': sell_price, 'value': revenue,
                                    'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                     portfolio.update({'shares': portfolio['shares'] - shares_to_sell, 'cash': portfolio['cash'] + revenue})
@@ -957,7 +1014,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                 elif not exited and hold_days >= time_decay_days and r_pct > 0 and pnl_pct < (0.5 * r_pct) and not is_strong_trend:
                     sell_price = row['close'] * (1 - slippage)
                     revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                    trades.append({'date': _data.index[i], 'action': 'SELL', 'exit_reason': 'time',
+                    trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'SELL', 'exit_reason': 'time',
                                    'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                    'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                     portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -981,7 +1038,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                     if exit_score >= exit_threshold:
                         sell_price = row['close'] * (1 - slippage)
                         revenue = portfolio['shares'] * sell_price * (1 - commission_rate)
-                        trades.append({'date': _data.index[i], 'action': 'TAKE_PROFIT', 'exit_reason': 'signal',
+                        trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'TAKE_PROFIT', 'exit_reason': 'signal',
                                        'shares': portfolio['shares'], 'price': sell_price, 'value': revenue,
                                        'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                         portfolio.update({'shares': 0, 'cash': portfolio['cash'] + revenue})
@@ -992,7 +1049,7 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                         shares_to_sell = portfolio['shares'] / 2.0
                         sell_price = row['close'] * (1 - slippage)
                         revenue = shares_to_sell * sell_price * (1 - commission_rate)
-                        trades.append({'date': _data.index[i], 'action': 'PARTIAL_TAKE_PROFIT', 'exit_reason': 'partial',
+                        trades.append({'date': _data.index[i], 'trade_id': trade_id, 'action': 'PARTIAL_TAKE_PROFIT', 'exit_reason': 'partial',
                                        'shares': shares_to_sell, 'price': sell_price, 'value': revenue,
                                        'pnl_pct': round(pnl_pct * 100, 2), 'hold_days': hold_days})
                         portfolio.update({'shares': portfolio['shares'] - shares_to_sell, 'cash': portfolio['cash'] + revenue})
@@ -1016,8 +1073,105 @@ def calculate_performance_metrics(_portfolio_values, _dates):
     kurt = returns.kurtosis()
     return {'total_return': total_return, 'max_drawdown': max_dd, 'sharpe_ratio': sharpe, 'volatility': volatility, 'var_95': var_95, 'skewness': skew, 'kurtosis': kurt}
 
+ENTRY_ACTIONS = ('BUY', 'PYRAMID_ADD')
+FULL_EXIT_ACTIONS = ('SELL', 'STOP_LOSS', 'TRAILING_STOP', 'TAKE_PROFIT')
+EXIT_ACTIONS = FULL_EXIT_ACTIONS + ('PARTIAL_TAKE_PROFIT',)
+
+
+def _streak_lengths(is_win):
+    """勝ち負けの並びから、連勝 (正) / 連敗 (負) の連続数の推移を返す。"""
+    streaks = []
+    current_streak = 0
+    for win in is_win:
+        if win:
+            current_streak = max(current_streak + 1, 1) if current_streak >= 0 else 1
+        else:
+            current_streak = min(current_streak - 1, -1) if current_streak <= 0 else -1
+        streaks.append(current_streak)
+    return streaks
+
+
+def _exit_breakdown(trades_df):
+    """#7 Exit理由別分析（計測基盤）。決済行 1 件ずつの損益率で集計する。"""
+    if 'exit_reason' not in trades_df.columns or 'pnl_pct' not in trades_df.columns:
+        return None
+    exit_trades = trades_df[trades_df['pnl_pct'].notna() & trades_df['exit_reason'].notna()].copy()
+    if exit_trades.empty:
+        return None
+    breakdown = {}
+    for reason in exit_trades['exit_reason'].unique():
+        r_df = exit_trades[exit_trades['exit_reason'] == reason]
+        wins_r = r_df[r_df['pnl_pct'] > 0]
+        breakdown[reason] = {
+            'count': int(len(r_df)),
+            'win_rate': round(len(wins_r) / len(r_df) * 100, 1),
+            'avg_pnl_pct': round(float(r_df['pnl_pct'].mean()), 2),
+            'avg_hold_days': round(float(r_df['hold_days'].mean()), 1) if 'hold_days' in r_df.columns and r_df['hold_days'].notna().any() else 0,
+        }
+    return breakdown
+
+
 def calculate_trade_metrics(trades_df):
+    """取引統計。trade_id 列があれば、ラウンドトリップ (新規 BUY から全決済まで) 単位で集計する。
+
+    1 ラウンドトリップの損益 = 総回収額 (部分利確・全決済の受取) − 総投下資金 (BUY・買い増しの
+    支払。手数料とスリッページを含む、value 列の合計)。これは口座残高の増減と一致する。
+    全決済に至っていない (最終日に保有中の) ラウンドトリップは統計に含めず、open_trades に件数だけ出す。
+    trade_id 列が無い旧形式の DataFrame は、従来どおり BUY と決済を先頭から 1 対 1 で対応させる。
+    """
     if trades_df.empty: return {}
+    if 'trade_id' not in trades_df.columns or trades_df['trade_id'].isna().all():
+        return _calculate_trade_metrics_legacy(trades_df)
+
+    trips = []
+    open_trades = 0
+    for _, g in trades_df.groupby('trade_id', sort=True):
+        entries = g[g['action'].isin(ENTRY_ACTIONS)]
+        exits = g[g['action'].isin(EXIT_ACTIONS)]
+        full_exits = g[g['action'].isin(FULL_EXIT_ACTIONS)]
+        if entries.empty:
+            continue
+        if full_exits.empty:
+            open_trades += 1
+            continue
+        invested = float(entries['value'].sum())
+        recovered = float(exits['value'].sum())
+        pnl = recovered - invested
+        hold = (pd.to_datetime(full_exits['date'].iloc[-1]) - pd.to_datetime(entries['date'].iloc[0])).days
+        trips.append({'pnl': pnl, 'ret': pnl / invested if invested > 0 else 0.0, 'hold_days': hold})
+
+    if not trips:
+        return {}
+
+    holds = [t['hold_days'] for t in trips]
+    metrics = {
+        'avg_hold_days': np.mean(holds),
+        'max_hold_days': np.max(holds),
+        'min_hold_days': np.min(holds),
+    }
+    wins = [t for t in trips if t['pnl'] > 0]
+    losses = [t for t in trips if t['pnl'] <= 0]
+    total_profit = sum(t['pnl'] for t in wins)
+    total_loss = abs(sum(t['pnl'] for t in losses))
+    metrics['total_trades'] = len(trips)
+    metrics['win_rate'] = len(wins) / len(trips) * 100
+    metrics['avg_win'] = np.mean([t['ret'] for t in wins]) * 100 if wins else 0
+    metrics['avg_loss'] = np.mean([t['ret'] for t in losses]) * 100 if losses else 0
+    metrics['profit_factor'] = total_profit / total_loss if total_loss > 0 else float('inf') if total_profit > 0 else 0
+    streaks = _streak_lengths([t['pnl'] > 0 for t in trips])
+    metrics['max_win_streak'] = max(streaks)
+    metrics['max_loss_streak'] = abs(min(streaks))
+    metrics['stop_loss_count'] = len(trades_df[trades_df['action'] == 'STOP_LOSS'])
+    metrics['trailing_stop_count'] = len(trades_df[trades_df['action'] == 'TRAILING_STOP'])
+    metrics['total_pnl'] = sum(t['pnl'] for t in trips)
+    metrics['open_trades'] = open_trades
+    if (breakdown := _exit_breakdown(trades_df)):
+        metrics['exit_breakdown'] = breakdown
+    return metrics
+
+
+def _calculate_trade_metrics_legacy(trades_df):
+    """trade_id 列が無い旧形式用。BUY と決済を先頭から 1 対 1 で対応させる (買い増し・部分利確は考慮しない)。"""
     buys = trades_df[trades_df['action'] == 'BUY']
     # #7 TAKE_PROFIT を売り一覧に追加（従来のバグ修正）
     sells = trades_df[trades_df['action'].isin(['SELL', 'STOP_LOSS', 'TRAILING_STOP', 'TAKE_PROFIT'])]
@@ -1056,33 +1210,13 @@ def calculate_trade_metrics(trades_df):
         total_profit = sum(wins) if wins else 0
         total_loss = abs(sum(losses)) if losses else 0
         metrics['profit_factor'] = total_profit / total_loss if total_loss > 0 else float('inf') if total_profit > 0 else 0
-        streaks = []
-        current_streak = 0
-        for r in trade_returns:
-            if r > 0:
-                current_streak = max(current_streak + 1, 1) if current_streak >= 0 else 1
-            else:
-                current_streak = min(current_streak - 1, -1) if current_streak <= 0 else -1
-            streaks.append(current_streak)
+        streaks = _streak_lengths([r > 0 for r in trade_returns])
         metrics['max_win_streak'] = max(streaks) if streaks else 0
         metrics['max_loss_streak'] = abs(min(streaks)) if streaks else 0
         metrics['stop_loss_count'] = len(trades_df[trades_df['action'] == 'STOP_LOSS'])
         metrics['trailing_stop_count'] = len(trades_df[trades_df['action'] == 'TRAILING_STOP'])
 
-    # #7 Exit理由別分析（計測基盤）
-    if 'exit_reason' in trades_df.columns and 'pnl_pct' in trades_df.columns:
-        exit_trades = trades_df[trades_df['pnl_pct'].notna() & trades_df['exit_reason'].notna()].copy()
-        if not exit_trades.empty:
-            breakdown = {}
-            for reason in exit_trades['exit_reason'].unique():
-                r_df = exit_trades[exit_trades['exit_reason'] == reason]
-                wins_r = r_df[r_df['pnl_pct'] > 0]
-                breakdown[reason] = {
-                    'count': int(len(r_df)),
-                    'win_rate': round(len(wins_r) / len(r_df) * 100, 1),
-                    'avg_pnl_pct': round(float(r_df['pnl_pct'].mean()), 2),
-                    'avg_hold_days': round(float(r_df['hold_days'].mean()), 1) if 'hold_days' in r_df.columns and r_df['hold_days'].notna().any() else 0,
-                }
-            metrics['exit_breakdown'] = breakdown
+    if (breakdown := _exit_breakdown(trades_df)):
+        metrics['exit_breakdown'] = breakdown
 
     return metrics

@@ -2,7 +2,6 @@
 
 計算は swing.py、ここは Streamlit の表示だけを担当する。
 """
-import hashlib
 import logging
 from datetime import timedelta
 from pathlib import Path
@@ -15,6 +14,7 @@ import swing
 from backtester import resolve_ticker_class
 from data_loader import load_data, us_eastern_today
 from ui_components import calculate_ui_signals
+from utils import cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -60,28 +60,44 @@ def _date_range(config: dict):
     return (end - timedelta(days=lookback)).isoformat(), end.isoformat()
 
 
-def load_universe(tickers: list[str], config: dict):
-    """全銘柄の価格とシグナルを計算する。戻り値: (prices, frames, 取得失敗銘柄)。"""
-    start, end = _date_range(config)
+@st.cache_data(ttl=3600, show_spinner="監視銘柄のデータを取得・計算中...")
+def _load_universe(tickers: tuple, start: str, end: str, ticker_classes: tuple):
+    """全銘柄の価格とシグナルを計算する (1 時間キャッシュ)。
+
+    引数はキャッシュキーなので、結果に影響する値 (銘柄・期間・商品クラス) をすべて明示的に受け取る。
+    config 全体を渡すと無関係な設定 (資金など) の変更でもキャッシュが外れる。
+    """
+    class_config = {"ticker_classes": {cls: list(members) for cls, members in ticker_classes}}
     prices, frames, failed = {}, {}, []
-    progress = st.progress(0.0, text="監視銘柄のデータを取得中...")
-    for i, ticker in enumerate(tickers):
-        progress.progress((i + 1) / len(tickers), text=f"取得・計算中: {ticker} ({i + 1}/{len(tickers)})")
+    for ticker in tickers:
         raw = load_data(ticker, start, end)
         if raw is None or raw.empty:
             failed.append(ticker)
             continue
         prices[ticker] = raw
-        params = {**swing.SIGNAL_PARAMS, "ticker_class": resolve_ticker_class(ticker, config)}
+        params = {**swing.SIGNAL_PARAMS, "ticker_class": resolve_ticker_class(ticker, class_config)}
         for strategy in swing.SWING_STRATEGIES:
             # 1 銘柄の計算エラーで画面全体を落とさない
             try:
-                key = hashlib.sha256((str(raw.values.tobytes()) + str(params) + strategy).encode()).hexdigest()
-                frames[(ticker, strategy)] = calculate_ui_signals(key, raw, params, strategy)
+                frames[(ticker, strategy)] = calculate_ui_signals(cache_key(raw, params, strategy), raw, params, strategy)
             except Exception as e:
                 logger.error(f"シグナル計算に失敗しました ({ticker}/{strategy}): {e}")
-    progress.empty()
     return prices, frames, failed
+
+
+def load_universe(tickers: list[str], config: dict):
+    """全銘柄の価格とシグナルを返す。戻り値: (prices, frames, 取得失敗銘柄)。
+
+    サイドバー操作などの再描画のたびに全銘柄を計算し直さないよう、結果は _load_universe が
+    キャッシュする。ただし取得に失敗した銘柄があるときは、一時的なエラー (レート制限など) の結果を
+    1 時間抱え込まないようキャッシュを捨て、次の再描画で取得し直す。
+    """
+    start, end = _date_range(config)
+    classes = tuple((cls, tuple(members)) for cls, members in config.get("ticker_classes", {}).items())
+    result = _load_universe(tuple(tickers), start, end, classes)
+    if result[2]:
+        _load_universe.clear()
+    return result
 
 
 @st.cache_data(show_spinner=False)

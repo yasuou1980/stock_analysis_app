@@ -1,10 +1,9 @@
 import streamlit as st
 import pandas as pd
-import hashlib
 from data_loader import load_data
 from backtester import calculate_performance_metrics, resolve_ticker_class
 from ui_components import cached_backtest, calculate_ui_signals
-from utils import load_config
+from utils import cache_key, load_config
 from datetime import datetime, timedelta
 import itertools
 
@@ -16,12 +15,12 @@ def evaluate_performance(params, raw_data, strategy_type):
     position_sizing_strategy = "固定リスク率 (Volatility Adjusted)"
     ps_params = {'target_risk': 0.02, 'max_position_ratio': 0.9}
 
-    data_hash = hashlib.sha256((str(raw_data.values.tobytes()) + str(params) + strategy_type).encode()).hexdigest()
+    data_hash = cache_key(raw_data, params, strategy_type)
     data = calculate_ui_signals(data_hash, raw_data, params, strategy_type)
     if data.empty: return None
 
     pyramid_thr = float(params.get('pyramid_threshold', 0.10))
-    results_hash = hashlib.sha256((str(data.values.tobytes()) + str(initial_capital) + str(commission_rate) + str(slippage) + position_sizing_strategy + str(ps_params) + strategy_type + str(pyramid_thr)).encode()).hexdigest()
+    results_hash = cache_key(data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
     results = cached_backtest(results_hash, data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type, pyramid_thr)
     metrics = calculate_performance_metrics(results['portfolio_values'], results['dates'])
 
@@ -69,8 +68,8 @@ def _phase1_grid(preset_choice, strategy_type):
         if preset_choice == "スイングトレード":
             return {
                 'short_window': [10, 15, 20],   # 3
-                'long_window': [40, 50, 65],     # 3 (プリセット 50 を中央に配置)
-                'adx_threshold': [18, 22],       # 2 (プリセット 18 を下限に合わせる)
+                'long_window': [40, 50, 65],     # 3 (プリセット 40 = swing.SIGNAL_PARAMS を下限に配置)
+                'adx_threshold': [20, 24],       # 2 (プリセット 20 を下限に合わせる)
             }  # = 18 通り
         else:  # 長期投資
             return {
@@ -164,7 +163,14 @@ def auto_optimize_silent(ticker, start_date_iso, end_date_iso, preset_choice, st
     return best_params
 
 
+OPTIMIZABLE_STRATEGIES = ("トレンドフォロー", "逆張り")
+
+
 def run_optimization(ticker, start_date, end_date, preset_choice, strategy_type):
+    if strategy_type not in OPTIMIZABLE_STRATEGIES:
+        st.warning("この戦略はパラメータ自動最適化に対応していません。")
+        return
+
     st.subheader(f"⚙️ {strategy_type}戦略の2段階最適化を実行中...")
 
     raw_data = load_data(ticker, start_date.isoformat(), end_date.isoformat())
@@ -259,20 +265,45 @@ def run_optimization(ticker, start_date, end_date, preset_choice, strategy_type)
     # ========================================
     # 結果表示
     # ========================================
+    # 適用ボタンは押下時の再実行 (最適化ボタンは False に戻る) でも描画・処理されなければならない。
+    # 結果を session_state に保存し、毎回の描画で呼ばれる render_optimization_result に任せる
+    st.session_state[OPT_RESULT_KEY] = {
+        'ticker': ticker, 'strategy_type': strategy_type, 'tested': actual_total, 'old_total': old_total,
+        'best_sharpe': best_sharpe, 'best_p_sharpe': best_p_sharpe, 'best_ret': best_ret, 'best_p_ret': best_p_ret,
+    }
+    render_optimization_result(ticker, strategy_type)
+
+
+OPT_RESULT_KEY = "optimization_result"
+
+
+def render_optimization_result(ticker, strategy_type):
+    """直近の最適化結果と「この設定を適用」ボタン。最適化を実行していない再描画でも呼ぶこと。
+
+    保存された結果が現在の銘柄・戦略のものでなければ何も描画しない (別の銘柄のパラメータを適用させない)。
+    """
+    result = st.session_state.get(OPT_RESULT_KEY)
+    if not result or result['ticker'] != ticker or result['strategy_type'] != strategy_type:
+        return
     st.subheader("🏆 最適化結果")
-    st.write(f"テスト済み: **{actual_total}通り**（従来{old_total:,}通り）")
+    st.write(f"テスト済み: **{result['tested']}通り**（従来{result['old_total']:,}通り）")
 
     col1, col2 = st.columns(2)
     with col1:
-        st.metric("最高シャープレシオ", f"{best_sharpe:.2f}")
-        st.json(best_p_sharpe)
-        if st.button("この設定を適用 (シャープレシオ)"):
-            st.session_state.params = best_p_sharpe
-            st.rerun()
-
+        _render_best(result['best_sharpe'], result['best_p_sharpe'], "最高シャープレシオ", "{:.2f}", "この設定を適用 (シャープレシオ)")
     with col2:
-        st.metric("最高リターン", f"{best_ret:.2f}%")
-        st.json(best_p_ret)
-        if st.button("この設定を適用 (リターン)"):
-            st.session_state.params = best_p_ret
-            st.rerun()
+        _render_best(result['best_ret'], result['best_p_ret'], "最高リターン", "{:.2f}%", "この設定を適用 (リターン)")
+
+
+def _render_best(best_value, best_params, metric_label, value_format, button_label):
+    """最良結果の表示と適用ボタン。有効な結果が無い (None) ときはボタンを無効にし、params に None を入れない。"""
+    if best_params is None:
+        st.metric(metric_label, "—")
+        st.info("有効な結果が得られませんでした (取引が発生しない等)。")
+        st.button(button_label, disabled=True, key=f"apply_{metric_label}")
+        return
+    st.metric(metric_label, value_format.format(best_value))
+    st.json(best_params)
+    if st.button(button_label, key=f"apply_{metric_label}"):
+        st.session_state.params = dict(best_params)
+        st.rerun()

@@ -4,9 +4,25 @@ import toml
 import tomli_w
 import pandas as pd
 import numpy as np
+import hashlib
 import logging
 
 logger = logging.getLogger(__name__)
+
+def df_hash(df: pd.DataFrame) -> str:
+    """DataFrame の内容 (値・インデックス・列名) から安定したキャッシュキーを作る。
+
+    `df.values.tobytes()` は object 型の列を含むとメモリアドレスをバイト列にしてしまい、
+    同じ内容でも毎回別のキーになる。pandas の行ハッシュ (値そのものから計算) を使う。
+    """
+    row_hashes = pd.util.hash_pandas_object(df, index=True).values.tobytes()
+    return hashlib.sha256(row_hashes + str(list(df.columns)).encode()).hexdigest()
+
+
+def cache_key(df: pd.DataFrame, *parts) -> str:
+    """DataFrame の内容と、キャッシュキーに影響する値 (パラメータ等) をまとめたキー。"""
+    return hashlib.sha256((df_hash(df) + "|" + "|".join(str(p) for p in parts)).encode()).hexdigest()
+
 
 @st.cache_data
 def load_config(filename="config.toml"):

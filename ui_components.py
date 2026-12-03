@@ -1,10 +1,30 @@
+import pandas as pd
 import streamlit as st
 import logging
 from datetime import datetime, timedelta
+from backtester import backtest_strategy, calculate_indicators_and_signals
 from utils import save_settings, load_settings
-from optimizer_ui import run_optimization, auto_optimize_silent
+
+
+_cached_indicators = st.cache_data(calculate_indicators_and_signals)
+cached_backtest = st.cache_data(backtest_strategy)
+
+
+def calculate_ui_signals(data_hash, data, params, strategy_type):
+    try:
+        return _cached_indicators(data_hash, data, params, strategy_type)
+    except (KeyError, ValueError) as e:
+        logging.getLogger(__name__).exception("指標計算のパラメータエラー")
+        st.error(f"指標計算中にパラメータエラーが発生しました: {e}")
+    except Exception as e:
+        logging.getLogger(__name__).exception("指標計算の予期しないエラー")
+        st.error(f"指標計算中に予期しないエラーが発生しました: {e}")
+    return pd.DataFrame()
+
 
 def setup_sidebar(TICKERS, PRESETS, params_config):
+    from optimizer_ui import auto_optimize_silent
+
     st.sidebar.title("設定")
 
     # --- Session State Initialization ---

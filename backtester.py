@@ -1,9 +1,5 @@
-import streamlit as st
 import pandas as pd
 import numpy as np
-import logging
-
-logger = logging.getLogger(__name__)
 
 
 # --- Pure pandas/numpy technical indicator implementations ---
@@ -97,18 +93,21 @@ def _stoch(df, k=14, d=3):
     df['stoch_d'] = stoch_d
 
 
-def _atr(df, length=14):
+def atr_series(data: pd.DataFrame, length: int = 14) -> pd.Series:
     """Average True Range - ボラティリティに基づく動的な値幅指標"""
-    high = df['high']
-    low = df['low']
-    close = df['close']
+    high = data['high']
+    low = data['low']
+    close = data['close']
     prev_close = close.shift(1)
     tr1 = high - low
     tr2 = (high - prev_close).abs()
     tr3 = (low - prev_close).abs()
     true_range = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = true_range.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
-    df['atr'] = atr
+    return true_range.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
+
+
+def _atr(df, length=14):
+    df['atr'] = atr_series(df, length)
 
 
 def _psar(df, af_start=0.02, af_step=0.02, af_max=0.2):
@@ -251,604 +250,457 @@ def compute_signal_gates(data, ticker_class=TICKER_CLASS_PLAIN):
     }
 
 
-@st.cache_data
-def calculate_indicators_and_signals(data_hash, _data, params, strategy_type="トレンドフォロー"):
-    """技術指標とシグナルを計算する"""
-    data = _data.copy()
+def _compute_trend_signals(data, params, gates):
+    """トレンドスコアと利確スコアを記録し、シグナルと EMA スロープを返す。"""
+    adx_threshold = params.get('adx_threshold', 20)
+    adx_col = next((col for col in data.columns if col.startswith('ADX')), None)
+
+    # 1. ADX+DI スコア & レンジ相場フィルタ
+    adx_score = 0
+    adx_trend_filter = np.ones(len(data), dtype=bool)
+    if adx_col:
+        dmp_col = next((col for col in data.columns if col.startswith('DMP')), None)
+        dmn_col = next((col for col in data.columns if col.startswith('DMN')), None)
+
+        if dmp_col and dmn_col:
+            adx_buy = (data[adx_col] > adx_threshold) & (data[dmp_col] > data[dmn_col])
+            adx_sell = (data[adx_col] > adx_threshold) & (data[dmn_col] > data[dmp_col])
+            adx_score = np.where(adx_buy, 1.5, np.where(adx_sell, -1.5, 0))
+        else:
+            adx_score = np.where(data[adx_col] > adx_threshold, 1.0, -1.0)
+
+        adx_trend_filter = (data[adx_col] >= adx_threshold).values
+
+    # 2. RSI ゾーンスコア
+    rsi_zone_score = np.where(data['rsi'] > 50, 0.5, np.where(data['rsi'] < 50, -0.5, 0))
+
+    # 3. EMA クロスイベントボーナス
+    ema_cross_up   = (data['sma_short'] > data['sma_long']) & (data['sma_short'].shift(1) <= data['sma_long'].shift(1))
+    ema_cross_down = (data['sma_short'] < data['sma_long']) & (data['sma_short'].shift(1) >= data['sma_long'].shift(1))
+    cross_bonus = np.where(ema_cross_up, 1.0, np.where(ema_cross_down, -1.0, 0))
+
+    # 4. ブレイクアウトスコア（20日 + 50日/100日高値ボーナス）
+    data['recent_high']     = data['close'].rolling(window=20).max().shift(1)
+    data['recent_low']      = data['close'].rolling(window=20).min().shift(1)
+    data['recent_high_50']  = data['close'].rolling(window=50).max().shift(1)
+    data['recent_high_100'] = data['close'].rolling(window=100).max().shift(1)
+    bo_20     = np.where(data['close'] > data['recent_high'], 1.5, 0.0)
+    bo_50     = np.where(data['close'] > data['recent_high_50'], 1.0, 0.0)
+    bo_100    = np.where(data['close'] > data['recent_high_100'], 1.0, 0.0)
+    bo_down20 = np.where(data['close'] < data['recent_low'], -1.5, 0.0)
+    breakout_score = bo_20 + bo_50 + bo_100 + bo_down20
+
+    # 5. ボリンジャーバンドブレイクアウトスコア
+    bb_trend_score = np.where(data['close'] > data['bbu'], 0.5, np.where(data['close'] < data['bbl'], -0.5, 0))
+
+    # 6. MACDゼロライン越え
+    macd_zero_cross_up   = (data['macd'] > 0) & (data['macd'].shift(1) <= 0)
+    macd_zero_cross_down = (data['macd'] < 0) & (data['macd'].shift(1) >= 0)
+    macd_zero_cross_score = np.where(macd_zero_cross_up, 2.0, np.where(macd_zero_cross_down, -2.0, 0))
+
+    # 7. RSI 底・天井からの反転確認
+    rsi_cross_up35   = (data['rsi'] > 35) & (data['rsi'].shift(1) <= 35)
+    rsi_cross_down65 = (data['rsi'] < 65) & (data['rsi'].shift(1) >= 65)
+    rsi_reversal_score = np.where(rsi_cross_up35, 2.0, np.where(rsi_cross_down65, -2.0, 0))
+
+    # 8. ベアリッシュダイバージェンス（ペナルティを緩和: 強トレンド中の早期キル防止）
+    # 比較対象の 15 本が揃うまでは、その指標のダイバージェンスを判定しない
+    rolling_max_close = data['close'].rolling(window=15).max().shift(1)
+    rolling_max_macdh = data['macdh'].rolling(window=15).max().shift(1)
+    rolling_max_rsi = data['rsi'].rolling(window=15).max().shift(1)
+    at_price_high = data['close'] >= rolling_max_close * 0.97
+    macd_diverging = (data['macdh'] > 0) & (rolling_max_macdh > 0) & (data['macdh'] < rolling_max_macdh * 0.7)
+    rsi_diverging = at_price_high & (data['rsi'] > 50) & (data['rsi'] < rolling_max_rsi * 0.9)
+    # ダブルダイバージェンス(MACD+RSI) = -3.5、MACD単体 = -2.0、RSI単体 = -1.5
+    double_div = at_price_high & macd_diverging & rsi_diverging
+    bearish_div_score = np.where(double_div, -3.5,
+                        np.where(at_price_high & macd_diverging, -2.0,
+                        np.where(rsi_diverging, -1.5, 0)))
+
+    # 9. EMAスロープスコア（トレンドの勢いを反映）
+    ema_slope_period = params.get('ema_slope_period', 5)
+    ema_slope = (data['sma_short'] - data['sma_short'].shift(ema_slope_period)) / data['sma_short'].shift(ema_slope_period) * 100
+    ema_slope = ema_slope.fillna(0)
+    ema_slope_score = np.where(ema_slope > 1.0, 1.0, np.where(ema_slope > 0.3, 0.5,
+                      np.where(ema_slope < -1.0, -1.0, np.where(ema_slope < -0.3, -0.5, 0))))
+
+    # 10. パラボリックSARスコア（加速するストップライン）
+    _psar(data)
+    psar_bearish_cross = (data['close'] < data['psar']) & (data['close'].shift(1) >= data['psar'].shift(1))
+    psar_bullish_cross = (data['close'] > data['psar']) & (data['close'].shift(1) <= data['psar'].shift(1))
+    psar_event_score = np.where(psar_bullish_cross, 1.5, np.where(psar_bearish_cross, -3.5, 0))
+    psar_state_score = np.where(data['psar_dir'] == 1, 0.5, -0.5)
+
+    # 11. 押し目買いシグナル（上昇トレンド確立後の RSI 戻り = +2.8）
+    long_ma_rising = data['sma_long'] > data['sma_long'].shift(5)
+    uptrend_confirmed = (data['close'] > data['sma_long']) & long_ma_rising
+    # 直近5日以内にRSIが40未満に沈んだあと、当日50を上抜け
+    rsi_recent_low = data['rsi'].rolling(window=5).min().shift(1) < 40
+    rsi_cross_up_50 = (data['rsi'] >= 50) & (data['rsi'].shift(1) < 50)
+    pullback_buy = uptrend_confirmed & rsi_recent_low & rsi_cross_up_50
+    pullback_score = np.where(pullback_buy, 2.8, 0.0)
+
+    # 12. スコア合算
+    ema_state_score = np.where(data['sma_short'] > data['sma_long'], 0.5, -0.5)
+    macd_hist_score = np.where(data['macdh'] > 0, 1.5, -1.5)
+
+    # 常時スコア（状態ベース：毎日評価）
+    state_scores = (ema_state_score + rsi_zone_score + macd_hist_score
+                    + adx_score + bb_trend_score + ema_slope_score + psar_state_score)
+    # イベントスコア（クロスオーバー等：発火日のみ非ゼロ）
+    event_scores = (cross_bonus + breakout_score
+                    + macd_zero_cross_score + rsi_reversal_score + bearish_div_score
+                    + psar_event_score + pullback_score)
+
+    # イベントスコアをEMA平滑化（数日間持続させる）
+    score_smooth_period = params.get('score_smooth_period', 3)
+    event_scores_series = pd.Series(event_scores, index=data.index)
+    smoothed_events = event_scores_series.ewm(span=score_smooth_period, adjust=False).mean()
+    # 平滑化で振幅が縮むため、元のスケールに近づける補正
+    smoothed_events = smoothed_events * (score_smooth_period * 0.6)
+
+    scores = state_scores + smoothed_events.values
+
+    # レンジ相場ではスコア半減
+    scores = np.where(adx_trend_filter, scores, scores * 0.5)
+
+    data['trend_score'] = scores
+
+    # 出来高フィルタ（条件を1.2倍に緩和し、シグナルを発生しやすく調整）
+    if 'volume' in data.columns:
+        vol_condition = (data['volume'] > data['vol_sma'] * 1.2).values
+    else:
+        vol_condition = np.ones(len(data), dtype=bool)
+
+    # マルチタイムフレームフィルタ
     try:
-        # EMA（指数平滑移動平均）
-        data['sma_short'] = _ema(data['close'], length=params['short_window'])
-        data['sma_long']  = _ema(data['close'], length=params['long_window'])
-
-        # RSI
-        data['rsi'] = _rsi(data['close'], length=params['rsi_period'])
-
-        # MACD
-        macd_df = _macd(data['close'], fast=params['macd_fast'], slow=params['macd_slow'], signal=params['macd_signal'])
-        data['macd']  = macd_df['macd']
-        data['macdh'] = macd_df['macdh']
-        data['macds'] = macd_df['macds']
-
-        # ボリンジャーバンド
-        bb_df = _bbands(data['close'], length=params['bb_length'], std=params['bb_std'])
-        data['bbl'] = bb_df['bbl']
-        data['bbm'] = bb_df['bbm']
-        data['bbu'] = bb_df['bbu']
-        data['bbb'] = bb_df['bbb']
-        data['bbp'] = bb_df['bbp']
-
-        # ADX (トレンド強度)
-        _adx(data, length=14)
-        adx_col = next((col for col in data.columns if col.startswith('ADX')), None)
-
-        # 出来高の移動平均 (20日)
-        if 'volume' in data.columns:
-            data['vol_sma'] = data['volume'].rolling(window=20).mean()
+        wk_short = max(params['short_window'] // 5, 2)
+        wk_long  = max(params['long_window'] // 5, 3)
+        weekly_close = data['close'].resample('W').last().dropna()
+        if len(weekly_close) >= max(wk_long, 5):
+            weekly_ema_s = weekly_close.ewm(span=wk_short, adjust=False).mean()
+            weekly_ema_l = weekly_close.ewm(span=wk_long,  adjust=False).mean()
+            weekly_bull = (weekly_ema_s > weekly_ema_l)
+            data['weekly_trend_up'] = weekly_bull.reindex(data.index, method='ffill').fillna(False)
         else:
-            data['vol_sma'] = 0
-
-        # ストキャスティクス
-        _stoch(data, k=params['stoch_k'], d=params['stoch_d'])
-
-        # ATR（動的ストップロス用）
-        _atr(data, length=14)
-
-        # 長期EMA（構造的トレイル・レジーム検出用）
-        data['ema21'] = _ema(data['close'], length=21)
-        data['ema50'] = _ema(data['close'], length=50)
-        data['ema200'] = _ema(data['close'], length=200)
-
-        # 移動平均乖離率
-        if 'sma_long' in data.columns and not data['sma_long'].isnull().all() and not (data['sma_long'] == 0).any():
-            data['deviation'] = ((data['close'] - data['sma_long']) / data['sma_long']) * 100
-        else:
-            data['deviation'] = 0
-
-        data['volatility'] = data['close'].pct_change().rolling(window=30).std().bfill(limit=5)
-
-        # 商品クラス別ゲート (実測の負けパターン遮断。詳細は compute_signal_gates 参照)
-        ticker_class = params.get('ticker_class', TICKER_CLASS_PLAIN)
-        gates = compute_signal_gates(data, ticker_class)
-
-        if strategy_type == "トレンドフォロー":
-            adx_threshold = params.get('adx_threshold', 20)
-
-            # 1. ADX+DI スコア & レンジ相場フィルタ
-            adx_score = 0
-            adx_trend_filter = np.ones(len(data), dtype=bool)  
-            if adx_col:
-                dmp_col = next((col for col in data.columns if col.startswith('DMP')), None)
-                dmn_col = next((col for col in data.columns if col.startswith('DMN')), None)
-
-                if dmp_col and dmn_col:
-                    adx_buy = (data[adx_col] > adx_threshold) & (data[dmp_col] > data[dmn_col])
-                    adx_sell = (data[adx_col] > adx_threshold) & (data[dmn_col] > data[dmp_col])
-                    adx_score = np.where(adx_buy, 1.5, np.where(adx_sell, -1.5, 0))
-                else:
-                    adx_score = np.where(data[adx_col] > adx_threshold, 1.0, -1.0)
-
-                adx_trend_filter = (data[adx_col] >= adx_threshold).values
-
-            # 2. RSI ゾーンスコア
-            rsi_zone_score = np.where(data['rsi'] > 50, 0.5, np.where(data['rsi'] < 50, -0.5, 0))
-
-            # 3. EMA クロスイベントボーナス
-            ema_cross_up   = (data['sma_short'] > data['sma_long']) & (data['sma_short'].shift(1) <= data['sma_long'].shift(1))
-            ema_cross_down = (data['sma_short'] < data['sma_long']) & (data['sma_short'].shift(1) >= data['sma_long'].shift(1))
-            cross_bonus = np.where(ema_cross_up, 1.0, np.where(ema_cross_down, -1.0, 0))
-
-            # 4. ブレイクアウトスコア（20日 + 50日/100日高値ボーナス）
-            data['recent_high']     = data['close'].rolling(window=20).max().shift(1)
-            data['recent_low']      = data['close'].rolling(window=20).min().shift(1)
-            data['recent_high_50']  = data['close'].rolling(window=50).max().shift(1)
-            data['recent_high_100'] = data['close'].rolling(window=100).max().shift(1)
-            bo_20     = np.where(data['close'] > data['recent_high'], 1.5, 0.0)
-            bo_50     = np.where(data['close'] > data['recent_high_50'], 1.0, 0.0)
-            bo_100    = np.where(data['close'] > data['recent_high_100'], 1.0, 0.0)
-            bo_down20 = np.where(data['close'] < data['recent_low'], -1.5, 0.0)
-            breakout_score = bo_20 + bo_50 + bo_100 + bo_down20
-
-            # 5. ボリンジャーバンドブレイクアウトスコア
-            bb_trend_score = np.where(data['close'] > data['bbu'], 0.5, np.where(data['close'] < data['bbl'], -0.5, 0))
-
-            # 6. MACDゼロライン越え
-            macd_zero_cross_up   = (data['macd'] > 0) & (data['macd'].shift(1) <= 0)
-            macd_zero_cross_down = (data['macd'] < 0) & (data['macd'].shift(1) >= 0)
-            macd_zero_cross_score = np.where(macd_zero_cross_up, 2.0, np.where(macd_zero_cross_down, -2.0, 0))
-
-            # 7. RSI 底・天井からの反転確認
-            rsi_cross_up35   = (data['rsi'] > 35) & (data['rsi'].shift(1) <= 35)
-            rsi_cross_down65 = (data['rsi'] < 65) & (data['rsi'].shift(1) >= 65)
-            rsi_reversal_score = np.where(rsi_cross_up35, 2.0, np.where(rsi_cross_down65, -2.0, 0))
-
-            # 8. ベアリッシュダイバージェンス（ペナルティを緩和: 強トレンド中の早期キル防止）
-            rolling_max_close = data['close'].rolling(window=15).max().shift(1).fillna(0)
-            rolling_max_macdh = data['macdh'].rolling(window=15).max().shift(1).fillna(0)
-            rolling_max_rsi = data['rsi'].rolling(window=15).max().shift(1).fillna(100)
-            at_price_high = data['close'] >= rolling_max_close * 0.97
-            macd_diverging = (data['macdh'] > 0) & (rolling_max_macdh > 0) & (data['macdh'] < rolling_max_macdh * 0.7)
-            rsi_diverging = at_price_high & (data['rsi'] > 50) & (data['rsi'] < rolling_max_rsi * 0.9)
-            # ダブルダイバージェンス(MACD+RSI) = -3.5、MACD単体 = -2.0、RSI単体 = -1.5
-            double_div = at_price_high & macd_diverging & rsi_diverging
-            bearish_div_score = np.where(double_div, -3.5,
-                                np.where(at_price_high & macd_diverging, -2.0,
-                                np.where(rsi_diverging, -1.5, 0)))
-
-            # 9. EMAスロープスコア（トレンドの勢いを反映）
-            ema_slope_period = params.get('ema_slope_period', 5)
-            ema_slope = (data['sma_short'] - data['sma_short'].shift(ema_slope_period)) / data['sma_short'].shift(ema_slope_period) * 100
-            ema_slope = ema_slope.fillna(0)
-            ema_slope_score = np.where(ema_slope > 1.0, 1.0, np.where(ema_slope > 0.3, 0.5,
-                              np.where(ema_slope < -1.0, -1.0, np.where(ema_slope < -0.3, -0.5, 0))))
-            data['ema_slope'] = ema_slope
-
-            # 10. パラボリックSARスコア（加速するストップライン）
-            _psar(data)
-            psar_bearish_cross = (data['close'] < data['psar']) & (data['close'].shift(1) >= data['psar'].shift(1))
-            psar_bullish_cross = (data['close'] > data['psar']) & (data['close'].shift(1) <= data['psar'].shift(1))
-            psar_event_score = np.where(psar_bullish_cross, 1.5, np.where(psar_bearish_cross, -3.5, 0))
-            psar_state_score = np.where(data['psar_dir'] == 1, 0.5, -0.5)
-
-            # 11. 押し目買いシグナル（上昇トレンド確立後の RSI 戻り = +2.8）
-            long_ma_rising = data['sma_long'] > data['sma_long'].shift(5)
-            uptrend_confirmed = (data['close'] > data['sma_long']) & long_ma_rising
-            # 直近5日以内にRSIが40未満に沈んだあと、当日50を上抜け
-            rsi_recent_low = data['rsi'].rolling(window=5).min().shift(1) < 40
-            rsi_cross_up_50 = (data['rsi'] >= 50) & (data['rsi'].shift(1) < 50)
-            pullback_buy = uptrend_confirmed & rsi_recent_low & rsi_cross_up_50
-            pullback_score = np.where(pullback_buy, 2.8, 0.0)
-
-            # 12. スコア合算
-            ema_state_score = np.where(data['sma_short'] > data['sma_long'], 0.5, -0.5)
-            macd_hist_score = np.where(data['macdh'] > 0, 1.5, -1.5)
-
-            # 常時スコア（状態ベース：毎日評価）
-            state_scores = (ema_state_score + rsi_zone_score + macd_hist_score
-                            + adx_score + bb_trend_score + ema_slope_score + psar_state_score)
-            # イベントスコア（クロスオーバー等：発火日のみ非ゼロ）
-            event_scores = (cross_bonus + breakout_score
-                            + macd_zero_cross_score + rsi_reversal_score + bearish_div_score
-                            + psar_event_score + pullback_score)
-
-            # イベントスコアをEMA平滑化（数日間持続させる）
-            score_smooth_period = params.get('score_smooth_period', 3)
-            event_scores_series = pd.Series(event_scores, index=data.index)
-            smoothed_events = event_scores_series.ewm(span=score_smooth_period, adjust=False).mean()
-            # 平滑化で振幅が縮むため、元のスケールに近づける補正
-            smoothed_events = smoothed_events * (score_smooth_period * 0.6)
-
-            scores = state_scores + smoothed_events.values
-
-            # レンジ相場ではスコア半減
-            scores = np.where(adx_trend_filter, scores, scores * 0.5)
-
-            data['trend_score'] = scores
-
-            # 出来高フィルタ（条件を1.2倍に緩和し、シグナルを発生しやすく調整）
-            if 'volume' in data.columns:
-                vol_condition = (data['volume'] > data['vol_sma'] * 1.2).values
-            else:
-                vol_condition = np.ones(len(data), dtype=bool)
-
-            # マルチタイムフレームフィルタ
-            try:
-                wk_short = max(params['short_window'] // 5, 2)
-                wk_long  = max(params['long_window'] // 5, 3)
-                weekly_close = data['close'].resample('W').last().dropna()
-                if len(weekly_close) >= max(wk_long, 5):
-                    weekly_ema_s = weekly_close.ewm(span=wk_short, adjust=False).mean()
-                    weekly_ema_l = weekly_close.ewm(span=wk_long,  adjust=False).mean()
-                    weekly_bull = (weekly_ema_s > weekly_ema_l)
-                    data['weekly_trend_up'] = weekly_bull.reindex(data.index, method='ffill').fillna(False)
-                else:
-                    data['weekly_trend_up'] = True
-            except Exception:
-                data['weekly_trend_up'] = True
-
-            # 週足MTF はソフトフィルタに変更:
-            # ハード AND ではなく、週足と不一致の場合のみ閾値を厳しく(+1.5)することで
-            # 週足転換点や調整後の再上昇を拾いやすくする
-            weekly_up   = data['weekly_trend_up'].values
-            weekly_down = ~weekly_up
-
-            # トレンド強度に応じた適応的シグナル閾値
-            if adx_col:
-                adx_values = data[adx_col].values
-                # 強いトレンド(ADX>30): 閾値を下げてエントリーしやすく
-                # 通常トレンド(ADX 20-30): 標準閾値
-                # 弱いトレンド(ADX<20): スコア半減で自然にフィルタ
-                buy_threshold = np.where(adx_values > 30, 3.5,
-                                np.where(adx_values > adx_threshold, 4.5, 5.5))
-                sell_threshold = np.where(adx_values > 30, -3.0,
-                                 np.where(adx_values > adx_threshold, -4.0, -5.0))
-            else:
-                buy_threshold = np.full(len(data), 5.5)
-                sell_threshold = np.full(len(data), -5.0)
-
-            # MTF 不一致時のペナルティを閾値に加算（買い:+1.5 / 売り:-1.5）
-            buy_threshold_adj  = buy_threshold  + np.where(weekly_up, 0.0, 1.5)
-            sell_threshold_adj = sell_threshold + np.where(weekly_down, 0.0, -1.5)
-
-            buy_raw     = (scores >= buy_threshold_adj)  & vol_condition
-            buy_signal  = buy_raw & gates['buy_ok']
-            # SELL は出来高フィルタを外す（薄商いの下落でエグジットが遅れるのを防ぐ）
-            # 代わりに構造確認を要求: 中期EMA(50)を割り込むまで新規SELLを出さない。
-            # 価格がEMA50より上での売りはレンジのダマシが多い（実測: 勝率0%・平均-23.7%）
-            structure_broken = (data['close'] < data['ema50']).values
-            sell_raw    = (scores <= sell_threshold_adj) & structure_broken
-            sell_signal = sell_raw & gates['trend_sell_ok']
-
-            # raw_signal = ゲート適用前の生シグナル (シャドー計測用)。
-            # 最終シグナルと異なる行 = ゲートが止めたシグナル。その後の値動きを
-            # 追跡することで、ゲートの妥当性をフォワードで直接検証できる
-            data['raw_signal'] = np.where(buy_raw, "BUY", np.where(sell_raw, "SELL", "HOLD"))
-            data['composite_signal'] = np.where(buy_signal, "BUY", np.where(sell_signal, "SELL", "HOLD"))
-
-            # --- エグジット専用シグナル（利確スコア制）---
-            exit_score = np.zeros(len(data))
-
-            # 1. 価格とSMAの関係
-            price_below_sma = (data['close'] < data['sma_short']) & (data['close'].shift(1) >= data['sma_short'].shift(1))
-            sma_slope_negative = ema_slope < 0
-            
-            # 2. オシレーターのピークアウト検知
-            macd_cross_down = (data['macdh'] < 0) & (data['macdh'].shift(1) >= 0)
-            # RSIが高値圏（70）から下落し始めた初動を捉える
-            rsi_overbought_turn = (data['rsi'].shift(1) >= 70) & (data['rsi'] < 65)
-            
-            # 3. トレンド系の崩れ
-            psar_bearish_cross = (data['close'] < data['psar']) & (data['close'].shift(1) >= data['psar'].shift(1))
-
-            # スコアの加算（シグナルの強さに応じて重み付け）
-            exit_score += np.where(price_below_sma, 1.5, 0)
-            exit_score += np.where(sma_slope_negative, 1.0, 0)
-            exit_score += np.where(macd_cross_down, 1.5, 0)
-            exit_score += np.where(psar_bearish_cross, 2.0, 0)
-            exit_score += np.where(rsi_overbought_turn, 1.5, 0)
-            # すでに計算済みのベアリッシュダイバージェンス（負の値）を利確スコアにも転用
-            # ペナルティ緩和に伴い閾値も調整（-4.0 → -2.0）
-            exit_score += np.where(bearish_div_score <= -2.0, 2.0, 0)
-
-            data['exit_score'] = exit_score
-            # バックテスト側で動的判定するため、ここでの exit_signal は一旦 HOLD 固定にするか列自体を作らない
-            data['exit_signal'] = "HOLD"
-        elif strategy_type == "逆張り":
-            stoch_upper = params.get('stoch_upper', 80)
-            stoch_lower = params.get('stoch_lower', 20)
-            rsi_upper = params.get('rsi_upper', 70)
-            rsi_lower = params.get('rsi_lower', 30)
-
-            # --- 方針1: 過熱圏「脱出」型トリガー（早すぎる売りの防止）---
-
-            # 1. ストキャスティクスの反転確認
-            # 買い: 売られすぎ圏でのゴールデンクロス（従来通り）
-            stoch_buy_cross = ((data['stoch_k'] > data['stoch_d'])
-                               & (data['stoch_k'].shift(1) <= data['stoch_d'].shift(1))
-                               & (data['stoch_k'] < stoch_lower))
-            # 売り: %Kが過熱圏を上から下抜けた瞬間（従来: 過熱圏内のデッドクロス）
-            stoch_exit_overbought = ((data['stoch_k'] < stoch_upper)
-                                     & (data['stoch_k'].shift(1) >= stoch_upper))
-            stoch_cross_score = np.where(stoch_buy_cross, 2.0,
-                                np.where(stoch_exit_overbought, -2.0, 0))
-            # 状態スコア: 過熱圏にいる間は0（従来: -1.0）→ 脱出時に-1.0
-            stoch_state_score = np.where(data['stoch_k'] < stoch_lower, 1.0,
-                                np.where(stoch_exit_overbought, -1.0, 0))
-
-            # 2. RSIの反発確認
-            # 買い: 売られすぎ圏からの反発（従来通り）
-            rsi_rebound_buy = (data['rsi'] < rsi_lower) & (data['rsi'] > data['rsi'].shift(1))
-            # 売り: RSIが過熱圏を上から下抜けた瞬間（従来: 過熱圏内で前日比マイナス）
-            rsi_exit_overbought = (data['rsi'] < rsi_upper) & (data['rsi'].shift(1) >= rsi_upper)
-            rsi_rebound_score = np.where(rsi_rebound_buy, 2.0,
-                                np.where(rsi_exit_overbought, -2.0, 0))
-            # 状態スコア: 過熱圏にいる間は0（従来: -1.0）→ 脱出時に-1.0
-            rsi_state_score = np.where(data['rsi'] < rsi_lower, 1.0,
-                              np.where(rsi_exit_overbought, -1.0, 0))
-
-            # 3. ボリンジャーバンドと移動平均乖離率
-            bb_score = np.where(data['close'] < data['bbl'], 1.5,
-                      np.where(data['close'] > data['bbu'], -1.5, 0))
-            dev_score = np.where(data['deviation'] < params.get('dev_lower', -10), 1.5,
-                       np.where(data['deviation'] > params.get('dev_upper', 10), -1.5, 0))
-
-            # --- 方針2: 上昇トレンド中の売りスコア減衰（バンドウォーク対策）---
-            ema_slope_period_c = params.get('ema_slope_period', 5)
-            ema_slope_c = ((data['sma_short'] - data['sma_short'].shift(ema_slope_period_c))
-                           / data['sma_short'].shift(ema_slope_period_c) * 100).fillna(0)
-            uptrend_momentum = (data['sma_short'] > data['sma_long']) & (ema_slope_c > 0)
-
-            # 売りコンポーネントと買いコンポーネントを分離し、上昇中は売り側を減衰
-            all_scores = [stoch_cross_score, stoch_state_score, rsi_rebound_score,
-                          rsi_state_score, bb_score, dev_score]
-            sell_component = sum(np.minimum(s, 0) for s in all_scores)
-            buy_component = sum(np.maximum(s, 0) for s in all_scores)
-            dampening = np.where(uptrend_momentum, 0.5, 1.0)
-            counter_scores = buy_component + sell_component * dampening
-
-            # --- 方針3: 直近安値ブレイクフィルター（価格ベースの確認）---
-            recent_low_5d = data['close'].rolling(window=5).min().shift(1)
-            price_break_down = data['close'] < recent_low_5d
-
-            # --- 方針4: モメンタム連動型売り閾値 ---
-            macdh_positive = data['macdh'] > 0
-            ema_slope_strong = ema_slope_c > 0.3
-            sell_threshold_c = np.where(macdh_positive & ema_slope_strong, -7.0,
-                               np.where(~macdh_positive | (ema_slope_c < 0), -3.0, -5.0))
-
-            # --- 方針5: 落ちるナイフ回避フィルター（逆張りBUYの精度改善）---
-            # 長期構造が崩れた銘柄（インバースETFの長期減価等）の押し目買いは
-            # 実測で10日後勝率0%・平均-18%。長期トレンドが生きている場合のみ買う。
-            long_ma_rising_c = data['sma_long'] > data['sma_long'].shift(10)
-            long_trend_ok = (data['close'] > data['ema200']) | long_ma_rising_c
-            # 乖離が深すぎる/RSIが極端に低い = 暴落モメンタム中（ナイフ）
-            falling_knife = (data['deviation'] < -15) | (data['rsi'] < 20)
-            # 反発の初動確認（陽転 or RSI上向き）が無い限りエントリーしない
-            rebound_confirm = (data['close'] > data['close'].shift(1)) | (data['rsi'] > data['rsi'].shift(1))
-
-            # 売られすぎ極値の当日は下落中であることが多いため、
-            # 「直近3日以内にスコアが買い閾値に達した + 当日反発確認」でエントリー
-            oversold_recent = (pd.Series(counter_scores, index=data.index)
-                               .rolling(window=3, min_periods=1).max() >= 5.0)
-
-            # 最終シグナル判定
-            buy_raw_c = oversold_recent & long_trend_ok & ~falling_knife & rebound_confirm
-            buy_signal_c = buy_raw_c & gates['buy_ok']
-
-            # 従来の売り（ダウ理論的な直近安値割れ ＋ スコア低下）
-            sell_signal_c = (counter_scores <= sell_threshold_c) & price_break_down
-
-            # ▼ 修正: 逆張りの「利益を伸ばす」利確シグナル
-            # 1. 利益確定: 過去5日以内にRSIが過熱圏に達しており、かつ今日「短期SMA」を下抜けた場合
-            recently_overbought = data['rsi'].rolling(window=5).max() >= rsi_upper
-            sma_break_down = (data['close'] < data['sma_short']) & (data['close'].shift(1) >= data['sma_short'].shift(1))
-            profit_take_signal = recently_overbought & sma_break_down
-
-            # 2. 早期撤退: エントリー後に勢いがなく、MACDがデッドクロスしてしまった場合
-            # MACDクロス単独では発火させず、価格が短期SMAを割っていることを必須にする
-            # （上昇トレンド中の一時的なモメンタム鈍化でのダマシ売りを防ぐ）
-            macd_cross_down_c = (data['macdh'] < 0) & (data['macdh'].shift(1) >= 0)
-
-            early_sell_signal_c = (profit_take_signal | macd_cross_down_c) & (data['close'] < data['sma_short'])
-
-            # --- 方針6: 強い上昇トレンド中の逆張り売り禁止 ---
-            # 長期EMAから+5%超乖離して上昇継続中の銘柄への過熱売りは
-            # 実測で10日後勝率21%・平均-14%（踏み上げられる）。
-            strong_uptrend_block = uptrend_momentum & (data['deviation'] > 5)
-
-            # --- 逆張りExitスコア（平均回帰達成度: #4実装） ---
-            counter_exit = np.zeros(len(data))
-            counter_exit += np.where((data['rsi'] > 50) & (data['rsi'].shift(1) <= 50), 1.5, 0)
-            counter_exit += np.where((data['close'] >= data['bbm']) & (data['close'].shift(1) < data['bbm'].shift(1)), 1.5, 0)
-            stoch_dk_cross = ((data['stoch_k'] < data['stoch_d'])
-                              & (data['stoch_k'].shift(1) >= data['stoch_d'].shift(1))
-                              & (data['stoch_k'] > 50))
-            counter_exit += np.where(stoch_dk_cross, 1.0, 0)
-            counter_exit += np.where((data['close'] >= data['sma_short']) & (data['close'].shift(1) < data['sma_short'].shift(1)), 1.0, 0)
-            counter_exit += np.where(data['rsi'] >= rsi_upper, 0.5, 0)
-            data['counter_exit_score'] = counter_exit
-
-            data['counter_score'] = counter_scores
-            # 逆張りSELLは「強さが残る状態からの反落」のみ許可
-            # (売られた後の売りは平均回帰と逆行する。実測 勝率32%→45%)
-            sell_raw_c = (sell_signal_c | early_sell_signal_c) & ~strong_uptrend_block
-            sell_final_c = sell_raw_c & gates['counter_sell_ok']
-            data['raw_signal'] = np.where(buy_raw_c, "BUY", np.where(sell_raw_c, "SELL", "HOLD"))
-            data['composite_signal'] = np.where(buy_signal_c, "BUY",
-                                       np.where(sell_final_c, "SELL", "HOLD"))
-
-        elif strategy_type == "押し目候補":
-            # 上昇トレンド (終値 > 200日単純平均) の中で RSI が売られ過ぎまで押した日。
-            # スイング用の BUY 候補専用チャンネルで、SELL は出さない (手仕舞いの優位性は
-            # 検証で確認できなかった: docs/signal_accuracy_2026-07.md 2026-11-08)。
-            # 4年バックフィル 10日エッジ (銘柄補正済み): +1.25pt (年別 +1.3/+1.2/+1.0/+1.7,
-            # IS≤2024 +1.22 / OOS2025〜 +1.28)、週あたり約2件。
-            # 隣接しきい値 RSI<40 は +0.68pt (2025年マイナス)、RSI<45 は -0.25pt と、
-            # 押しが深いほど良い単調な傾きがあり、<35 の優位性が偶然のしきい値でないことを支持する
-            data['sma200'] = data['close'].rolling(window=200).mean()
-            pullback_rsi = params.get('pullback_rsi', PULLBACK_RSI_MAX)
-            pull_raw = ((data['close'] > data['sma200']) & (data['rsi'] < pullback_rsi)).to_numpy()
-            data['raw_signal'] = np.where(pull_raw, "BUY", "HOLD")
-            data['composite_signal'] = np.where(pull_raw & gates['buy_ok'], "BUY", "HOLD")
-            # 押しの深さ (大きいほど深い)。履歴 CSV の score 列に記録する
-            data['pullback_score'] = pullback_rsi - data['rsi']
-
-        elif strategy_type == "レジーム切替":
-            adx_threshold = params.get('adx_threshold', 20)
-            stoch_upper = params.get('stoch_upper', 80)
-            stoch_lower = params.get('stoch_lower', 20)
-            rsi_upper   = params.get('rsi_upper', 70)
-            rsi_lower   = params.get('rsi_lower', 30)
-
-            # --- レジーム判定 (ADX + BBスクイーズ) ---
-            bb_width_ma = data['bbb'].rolling(window=20).mean()
-            bb_in_squeeze = data['bbb'] < bb_width_ma * 0.8
-            bb_expanding = (data['bbb'] > data['bbb'].shift(1)) & bb_in_squeeze.shift(1).fillna(False)
-            if adx_col:
-                adx_vals = data[adx_col]
-                regime_arr = np.where(adx_vals >= 25, 'TREND',
-                             np.where(bb_expanding, 'BREAKOUT',
-                             np.where(adx_vals < 20, 'COUNTER', 'NEUTRAL')))
-            else:
-                regime_arr = np.where(bb_expanding, 'BREAKOUT', 'COUNTER')
-            data['regime'] = regime_arr
-
-            # --- トレンドフォロースコア計算 ---
-            adx_score_r = 0
-            adx_trend_filter_r = np.ones(len(data), dtype=bool)
-            if adx_col:
-                dmp_r = next((c for c in data.columns if c.startswith('DMP')), None)
-                dmn_r = next((c for c in data.columns if c.startswith('DMN')), None)
-                if dmp_r and dmn_r:
-                    adx_score_r = np.where((data[adx_col] > adx_threshold) & (data[dmp_r] > data[dmn_r]), 1.5,
-                                  np.where((data[adx_col] > adx_threshold) & (data[dmn_r] > data[dmp_r]), -1.5, 0))
-                else:
-                    adx_score_r = np.where(data[adx_col] > adx_threshold, 1.0, -1.0)
-                adx_trend_filter_r = (data[adx_col] >= adx_threshold).values
-
-            rsi_zone_r    = np.where(data['rsi'] > 50, 0.5, np.where(data['rsi'] < 50, -0.5, 0))
-            cross_up_r    = (data['sma_short'] > data['sma_long']) & (data['sma_short'].shift(1) <= data['sma_long'].shift(1))
-            cross_down_r  = (data['sma_short'] < data['sma_long']) & (data['sma_short'].shift(1) >= data['sma_long'].shift(1))
-            cross_bonus_r = np.where(cross_up_r, 1.0, np.where(cross_down_r, -1.0, 0))
-            data['recent_high_r'] = data['close'].rolling(window=20).max().shift(1)
-            data['recent_low_r']  = data['close'].rolling(window=20).min().shift(1)
-            breakout_r    = np.where(data['close'] > data['recent_high_r'], 1.0,
-                           np.where(data['close'] < data['recent_low_r'], -1.0, 0))
-            bb_trend_r    = np.where(data['close'] > data['bbu'], 0.5, np.where(data['close'] < data['bbl'], -0.5, 0))
-            macd_zero_r   = np.where((data['macd'] > 0) & (data['macd'].shift(1) <= 0), 2.0,
-                           np.where((data['macd'] < 0) & (data['macd'].shift(1) >= 0), -2.0, 0))
-            rsi_rev_r     = np.where((data['rsi'] > 35) & (data['rsi'].shift(1) <= 35), 2.0,
-                           np.where((data['rsi'] < 65) & (data['rsi'].shift(1) >= 65), -2.0, 0))
-            rc_max_cl = data['close'].rolling(15).max().shift(1).fillna(0)
-            rc_max_mh = data['macdh'].rolling(15).max().shift(1).fillna(0)
-            rc_max_rs = data['rsi'].rolling(15).max().shift(1).fillna(100)
-            at_hi_r   = data['close'] >= rc_max_cl * 0.97
-            md_r      = (data['macdh'] > 0) & (rc_max_mh > 0) & (data['macdh'] < rc_max_mh * 0.7)
-            rd_r      = at_hi_r & (data['rsi'] > 50) & (data['rsi'] < rc_max_rs * 0.9)
-            bdiv_r    = np.where(at_hi_r & md_r & rd_r, -6.0,
-                       np.where(at_hi_r & md_r, -4.0, np.where(rd_r, -3.0, 0)))
-            esp_r     = params.get('ema_slope_period', 5)
-            eslope_r  = ((data['sma_short'] - data['sma_short'].shift(esp_r))
-                         / data['sma_short'].shift(esp_r) * 100).fillna(0)
-            eslope_sc_r = np.where(eslope_r > 1.0, 1.0, np.where(eslope_r > 0.3, 0.5,
-                          np.where(eslope_r < -1.0, -1.0, np.where(eslope_r < -0.3, -0.5, 0))))
-            _psar(data)
-            psar_bear_r = (data['close'] < data['psar']) & (data['close'].shift(1) >= data['psar'].shift(1))
-            psar_bull_r = (data['close'] > data['psar']) & (data['close'].shift(1) <= data['psar'].shift(1))
-            psar_ev_r   = np.where(psar_bull_r, 1.5, np.where(psar_bear_r, -3.5, 0))
-            psar_st_r   = np.where(data['psar_dir'] == 1, 0.5, -0.5)
-            ema_st_r    = np.where(data['sma_short'] > data['sma_long'], 0.5, -0.5)
-            mh_sc_r     = np.where(data['macdh'] > 0, 1.5, -1.5)
-            state_r     = ema_st_r + rsi_zone_r + mh_sc_r + adx_score_r + bb_trend_r + eslope_sc_r + psar_st_r
-            event_r     = cross_bonus_r + breakout_r + macd_zero_r + rsi_rev_r + bdiv_r + psar_ev_r
-            ssp_r       = params.get('score_smooth_period', 3)
-            smoothed_r  = pd.Series(event_r, index=data.index).ewm(span=ssp_r, adjust=False).mean() * (ssp_r * 0.6)
-            trend_sc_r  = state_r + smoothed_r.values
-            trend_sc_r  = np.where(adx_trend_filter_r, trend_sc_r, trend_sc_r * 0.5)
-
-            if 'volume' in data.columns:
-                vol_cond_r = (data['volume'] > data['vol_sma'] * 1.2).values
-            else:
-                vol_cond_r = np.ones(len(data), dtype=bool)
-            try:
-                wks_r = max(params['short_window'] // 5, 2)
-                wkl_r = max(params['long_window'] // 5, 3)
-                wc_r  = data['close'].resample('W').last().dropna()
-                if len(wc_r) >= max(wkl_r, 5):
-                    wtu_r = (wc_r.ewm(span=wks_r, adjust=False).mean()
-                             > wc_r.ewm(span=wkl_r, adjust=False).mean())
-                    data['weekly_trend_up_r'] = wtu_r.reindex(data.index, method='ffill').fillna(False)
-                else:
-                    data['weekly_trend_up_r'] = True
-            except Exception:
-                data['weekly_trend_up_r'] = True
-            mtf_buy_r  = data['weekly_trend_up_r'].values
-            mtf_sell_r = ~data['weekly_trend_up_r'].values
-
-            if adx_col:
-                av_r = data[adx_col].values
-                bthr_r  = np.where(av_r > 30, 3.5, np.where(av_r > adx_threshold, 4.5, 5.5))
-                sthr_r  = np.where(av_r > 30, -3.0, np.where(av_r > adx_threshold, -4.0, -5.0))
-            else:
-                bthr_r = 5.5; sthr_r = -5.0
-
-            trend_buy_raw_r = (trend_sc_r >= bthr_r) & vol_cond_r & mtf_buy_r
-            trend_buy_r  = trend_buy_raw_r & gates['buy_ok']
-            # SELL は出来高フィルタの代わりに構造確認（EMA50割れ）を要求
-            structure_broken_r = (data['close'] < data['ema50']).values
-            trend_sell_raw_r = (trend_sc_r <= sthr_r) & structure_broken_r & mtf_sell_r
-            trend_sell_r = trend_sell_raw_r & gates['trend_sell_ok']
-
-            exit_sc_r = np.zeros(len(data))
-            exit_sc_r += np.where((data['close'] < data['sma_short']) & (data['close'].shift(1) >= data['sma_short'].shift(1)), 1.5, 0)
-            exit_sc_r += np.where(eslope_r < 0, 1.0, 0)
-            exit_sc_r += np.where((data['macdh'] < 0) & (data['macdh'].shift(1) >= 0), 1.5, 0)
-            exit_sc_r += np.where(psar_bear_r, 2.0, 0)
-            exit_sc_r += np.where((data['rsi'].shift(1) >= 70) & (data['rsi'] < 65), 1.5, 0)
-            exit_sc_r += np.where(bdiv_r <= -4.0, 2.0, 0)
-            data['exit_score'] = exit_sc_r
-
-            # --- 逆張りスコア計算 ---
-            stoch_buy_cr = ((data['stoch_k'] > data['stoch_d'])
-                            & (data['stoch_k'].shift(1) <= data['stoch_d'].shift(1))
-                            & (data['stoch_k'] < stoch_lower))
-            stoch_xob_r  = (data['stoch_k'] < stoch_upper) & (data['stoch_k'].shift(1) >= stoch_upper)
-            stoch_cr_sc  = np.where(stoch_buy_cr, 2.0, np.where(stoch_xob_r, -2.0, 0))
-            stoch_st_cr  = np.where(data['stoch_k'] < stoch_lower, 1.0, np.where(stoch_xob_r, -1.0, 0))
-            rsi_rb_cr    = (data['rsi'] < rsi_lower) & (data['rsi'] > data['rsi'].shift(1))
-            rsi_xob_r    = (data['rsi'] < rsi_upper) & (data['rsi'].shift(1) >= rsi_upper)
-            rsi_rb_sc    = np.where(rsi_rb_cr, 2.0, np.where(rsi_xob_r, -2.0, 0))
-            rsi_st_cr    = np.where(data['rsi'] < rsi_lower, 1.0, np.where(rsi_xob_r, -1.0, 0))
-            bb_sc_cr     = np.where(data['close'] < data['bbl'], 1.5, np.where(data['close'] > data['bbu'], -1.5, 0))
-            dev_sc_cr    = np.where(data['deviation'] < params.get('dev_lower', -10), 1.5,
-                          np.where(data['deviation'] > params.get('dev_upper', 10), -1.5, 0))
-            eslope_cr    = ((data['sma_short'] - data['sma_short'].shift(esp_r))
-                            / data['sma_short'].shift(esp_r) * 100).fillna(0)
-            uptrend_cr   = (data['sma_short'] > data['sma_long']) & (eslope_cr > 0)
-            all_sc_cr    = [stoch_cr_sc, stoch_st_cr, rsi_rb_sc, rsi_st_cr, bb_sc_cr, dev_sc_cr]
-            sell_c_cr    = sum(np.minimum(s, 0) for s in all_sc_cr)
-            buy_c_cr     = sum(np.maximum(s, 0) for s in all_sc_cr)
-            counter_sc_r = buy_c_cr + sell_c_cr * np.where(uptrend_cr, 0.5, 1.0)
-            rl5_r        = data['close'].rolling(5).min().shift(1)
-            pbdn_r       = data['close'] < rl5_r
-            sell_thr_cr  = np.where((data['macdh'] > 0) & (eslope_cr > 0.3), -7.0,
-                          np.where((data['macdh'] <= 0) | (eslope_cr < 0), -3.0, -5.0))
-            # 落ちるナイフ回避フィルター（逆張りパートにも適用）
-            lmr_cr = data['sma_long'] > data['sma_long'].shift(10)
-            lt_ok_cr = (data['close'] > data['ema200']) | lmr_cr
-            knife_cr = (data['deviation'] < -15) | (data['rsi'] < 20)
-            rebound_cr = (data['close'] > data['close'].shift(1)) | (data['rsi'] > data['rsi'].shift(1))
-            osr_cr = (pd.Series(counter_sc_r, index=data.index)
-                      .rolling(window=3, min_periods=1).max() >= 5.0)
-            counter_buy_raw_r = osr_cr & lt_ok_cr & ~knife_cr & rebound_cr
-            counter_buy_r  = counter_buy_raw_r & gates['buy_ok']
-            counter_sell_r = (counter_sc_r <= sell_thr_cr) & pbdn_r
-            rob_r = data['rsi'].rolling(5).max() >= rsi_upper
-            smabr_r = (data['close'] < data['sma_short']) & (data['close'].shift(1) >= data['sma_short'].shift(1))
-            early_sell_cr = ((rob_r & smabr_r) | ((data['macdh'] < 0) & (data['macdh'].shift(1) >= 0))) \
-                            & (data['close'] < data['sma_short'])
-            # 強い上昇トレンド中の逆張り売り禁止
-            strong_up_block_r = uptrend_cr & (data['deviation'] > 5)
-            counter_sell_raw_r = (counter_sell_r | early_sell_cr) & ~strong_up_block_r
-            counter_sell_all_r = counter_sell_raw_r & gates['counter_sell_ok']
-
-            c_exit_r = np.zeros(len(data))
-            c_exit_r += np.where((data['rsi'] > 50) & (data['rsi'].shift(1) <= 50), 1.5, 0)
-            c_exit_r += np.where((data['close'] >= data['bbm']) & (data['close'].shift(1) < data['bbm'].shift(1)), 1.5, 0)
-            sdk_r = ((data['stoch_k'] < data['stoch_d'])
-                     & (data['stoch_k'].shift(1) >= data['stoch_d'].shift(1))
-                     & (data['stoch_k'] > 50))
-            c_exit_r += np.where(sdk_r, 1.0, 0)
-            c_exit_r += np.where((data['close'] >= data['sma_short']) & (data['close'].shift(1) < data['sma_short'].shift(1)), 1.0, 0)
-            c_exit_r += np.where(data['rsi'] >= rsi_upper, 0.5, 0)
-            data['counter_exit_score'] = c_exit_r
-
-            # --- レジームに応じたシグナル選択 ---
-            is_trend_r   = (data['regime'] == 'TREND') | (data['regime'] == 'BREAKOUT')
-            is_counter_r = data['regime'] == 'COUNTER'
-            comp_buy_r   = (is_trend_r & trend_buy_r) | (is_counter_r & counter_buy_r)
-            comp_sell_r  = (is_trend_r & trend_sell_r) | (is_counter_r & counter_sell_all_r)
-            raw_buy_r    = (is_trend_r & trend_buy_raw_r) | (is_counter_r & counter_buy_raw_r)
-            raw_sell_r   = (is_trend_r & trend_sell_raw_r) | (is_counter_r & counter_sell_raw_r)
-            data['raw_signal'] = np.where(raw_buy_r, "BUY", np.where(raw_sell_r, "SELL", "HOLD"))
-            data['composite_signal'] = np.where(comp_buy_r, "BUY", np.where(comp_sell_r, "SELL", "HOLD"))
-            data['trend_score']   = trend_sc_r
-            data['counter_score'] = counter_sc_r
-
-        data.dropna(inplace=True)
-        return data
-    except (KeyError, ValueError) as e:
-        st.error(f"指標計算中にパラメータエラーが発生しました: {e}")
-        logger.error(f"Indicator calculation parameter error: {e}", exc_info=True)
-        return pd.DataFrame()
-    except Exception as e:
-        st.error(f"指標計算中に予期しないエラーが発生しました: {e}")
-        logger.error(f"Indicator calculation unexpected error: {e}", exc_info=True)
-        return pd.DataFrame()
+            data['weekly_trend_up'] = True
+    except Exception:
+        data['weekly_trend_up'] = True
+
+    # 週足MTF はソフトフィルタに変更:
+    # ハード AND ではなく、週足と不一致の場合のみ閾値を厳しく(+1.5)することで
+    # 週足転換点や調整後の再上昇を拾いやすくする
+    weekly_up   = data['weekly_trend_up'].values
+    weekly_down = ~weekly_up
+
+    # トレンド強度に応じた適応的シグナル閾値
+    if adx_col:
+        adx_values = data[adx_col].values
+        # 強いトレンド(ADX>30): 閾値を下げてエントリーしやすく
+        # 通常トレンド(ADX 20-30): 標準閾値
+        # 弱いトレンド(ADX<20): スコア半減で自然にフィルタ
+        buy_threshold = np.where(adx_values > 30, 3.5,
+                        np.where(adx_values > adx_threshold, 4.5, 5.5))
+        sell_threshold = np.where(adx_values > 30, -3.0,
+                         np.where(adx_values > adx_threshold, -4.0, -5.0))
+    else:
+        buy_threshold = np.full(len(data), 5.5)
+        sell_threshold = np.full(len(data), -5.0)
+
+    # MTF 不一致時のペナルティを閾値に加算（買い:+1.5 / 売り:-1.5）
+    buy_threshold_adj  = buy_threshold  + np.where(weekly_up, 0.0, 1.5)
+    sell_threshold_adj = sell_threshold + np.where(weekly_down, 0.0, -1.5)
+
+    buy_raw     = (scores >= buy_threshold_adj)  & vol_condition
+    buy_signal  = buy_raw & gates['buy_ok']
+    # SELL は出来高フィルタを外す（薄商いの下落でエグジットが遅れるのを防ぐ）
+    # 代わりに構造確認を要求: 中期EMA(50)を割り込むまで新規SELLを出さない。
+    # 価格がEMA50より上での売りはレンジのダマシが多い（実測: 勝率0%・平均-23.7%）
+    structure_broken = (data['close'] < data['ema50']).values
+    sell_raw    = (scores <= sell_threshold_adj) & structure_broken
+    sell_signal = sell_raw & gates['trend_sell_ok']
+
+    # raw_signal = ゲート適用前の生シグナル (シャドー計測用)。
+    # 最終シグナルと異なる行 = ゲートが止めたシグナル。その後の値動きを
+    # 追跡することで、ゲートの妥当性をフォワードで直接検証できる
+    raw_signal = np.where(buy_raw, "BUY", np.where(sell_raw, "SELL", "HOLD"))
+    composite_signal = np.where(buy_signal, "BUY", np.where(sell_signal, "SELL", "HOLD"))
+
+    # --- エグジット専用シグナル（利確スコア制）---
+    exit_score = np.zeros(len(data))
+
+    # 1. 価格とSMAの関係
+    price_below_sma = (data['close'] < data['sma_short']) & (data['close'].shift(1) >= data['sma_short'].shift(1))
+    sma_slope_negative = ema_slope < 0
+
+    # 2. オシレーターのピークアウト検知
+    macd_cross_down = (data['macdh'] < 0) & (data['macdh'].shift(1) >= 0)
+    # RSIが高値圏（70）から下落し始めた初動を捉える
+    rsi_overbought_turn = (data['rsi'].shift(1) >= 70) & (data['rsi'] < 65)
+
+    # スコアの加算（シグナルの強さに応じて重み付け）
+    exit_score += np.where(price_below_sma, 1.5, 0)
+    exit_score += np.where(sma_slope_negative, 1.0, 0)
+    exit_score += np.where(macd_cross_down, 1.5, 0)
+    exit_score += np.where(psar_bearish_cross, 2.0, 0)
+    exit_score += np.where(rsi_overbought_turn, 1.5, 0)
+    # すでに計算済みのベアリッシュダイバージェンス（負の値）を利確スコアにも転用
+    # ペナルティ緩和に伴い閾値も調整（-4.0 → -2.0）
+    exit_score += np.where(bearish_div_score <= -2.0, 2.0, 0)
+
+    data['exit_score'] = exit_score
+    return raw_signal, composite_signal, ema_slope
+
+
+def _compute_counter_signals(data, params, gates):
+    """逆張りスコアと利確スコアを記録し、ゲート適用前後のシグナルを返す。"""
+    stoch_upper = params.get('stoch_upper', 80)
+    stoch_lower = params.get('stoch_lower', 20)
+    rsi_upper = params.get('rsi_upper', 70)
+    rsi_lower = params.get('rsi_lower', 30)
+
+    # --- 方針1: 過熱圏「脱出」型トリガー（早すぎる売りの防止）---
+
+    # 1. ストキャスティクスの反転確認
+    # 買い: 売られすぎ圏でのゴールデンクロス（従来通り）
+    stoch_buy_cross = ((data['stoch_k'] > data['stoch_d'])
+                       & (data['stoch_k'].shift(1) <= data['stoch_d'].shift(1))
+                       & (data['stoch_k'] < stoch_lower))
+    # 売り: %Kが過熱圏を上から下抜けた瞬間（従来: 過熱圏内のデッドクロス）
+    stoch_exit_overbought = ((data['stoch_k'] < stoch_upper)
+                             & (data['stoch_k'].shift(1) >= stoch_upper))
+    stoch_cross_score = np.where(stoch_buy_cross, 2.0,
+                        np.where(stoch_exit_overbought, -2.0, 0))
+    # 状態スコア: 過熱圏にいる間は0（従来: -1.0）→ 脱出時に-1.0
+    stoch_state_score = np.where(data['stoch_k'] < stoch_lower, 1.0,
+                        np.where(stoch_exit_overbought, -1.0, 0))
+
+    # 2. RSIの反発確認
+    # 買い: 売られすぎ圏からの反発（従来通り）
+    rsi_rebound_buy = (data['rsi'] < rsi_lower) & (data['rsi'] > data['rsi'].shift(1))
+    # 売り: RSIが過熱圏を上から下抜けた瞬間（従来: 過熱圏内で前日比マイナス）
+    rsi_exit_overbought = (data['rsi'] < rsi_upper) & (data['rsi'].shift(1) >= rsi_upper)
+    rsi_rebound_score = np.where(rsi_rebound_buy, 2.0,
+                        np.where(rsi_exit_overbought, -2.0, 0))
+    # 状態スコア: 過熱圏にいる間は0（従来: -1.0）→ 脱出時に-1.0
+    rsi_state_score = np.where(data['rsi'] < rsi_lower, 1.0,
+                      np.where(rsi_exit_overbought, -1.0, 0))
+
+    # 3. ボリンジャーバンドと移動平均乖離率
+    bb_score = np.where(data['close'] < data['bbl'], 1.5,
+              np.where(data['close'] > data['bbu'], -1.5, 0))
+    dev_score = np.where(data['deviation'] < params.get('dev_lower', -10), 1.5,
+               np.where(data['deviation'] > params.get('dev_upper', 10), -1.5, 0))
+
+    # --- 方針2: 上昇トレンド中の売りスコア減衰（バンドウォーク対策）---
+    ema_slope_period_c = params.get('ema_slope_period', 5)
+    ema_slope_c = ((data['sma_short'] - data['sma_short'].shift(ema_slope_period_c))
+                   / data['sma_short'].shift(ema_slope_period_c) * 100).fillna(0)
+    uptrend_momentum = (data['sma_short'] > data['sma_long']) & (ema_slope_c > 0)
+
+    # 売りコンポーネントと買いコンポーネントを分離し、上昇中は売り側を減衰
+    all_scores = [stoch_cross_score, stoch_state_score, rsi_rebound_score,
+                  rsi_state_score, bb_score, dev_score]
+    sell_component = sum(np.minimum(s, 0) for s in all_scores)
+    buy_component = sum(np.maximum(s, 0) for s in all_scores)
+    dampening = np.where(uptrend_momentum, 0.5, 1.0)
+    counter_scores = buy_component + sell_component * dampening
+
+    # --- 方針3: 直近安値ブレイクフィルター（価格ベースの確認）---
+    recent_low_5d = data['close'].rolling(window=5).min().shift(1)
+    price_break_down = data['close'] < recent_low_5d
+
+    # --- 方針4: モメンタム連動型売り閾値 ---
+    macdh_positive = data['macdh'] > 0
+    ema_slope_strong = ema_slope_c > 0.3
+    sell_threshold_c = np.where(macdh_positive & ema_slope_strong, -7.0,
+                       np.where((data['macdh'] <= 0) | (ema_slope_c < 0), -3.0, -5.0))
+
+    # --- 方針5: 落ちるナイフ回避フィルター（逆張りBUYの精度改善）---
+    # 長期構造が崩れた銘柄（インバースETFの長期減価等）の押し目買いは
+    # 実測で10日後勝率0%・平均-18%。長期トレンドが生きている場合のみ買う。
+    long_ma_rising_c = data['sma_long'] > data['sma_long'].shift(10)
+    long_trend_ok = (data['close'] > data['ema200']) | long_ma_rising_c
+    # 乖離が深すぎる/RSIが極端に低い = 暴落モメンタム中（ナイフ）
+    falling_knife = (data['deviation'] < -15) | (data['rsi'] < 20)
+    # 反発の初動確認（陽転 or RSI上向き）が無い限りエントリーしない
+    rebound_confirm = (data['close'] > data['close'].shift(1)) | (data['rsi'] > data['rsi'].shift(1))
+
+    # 売られすぎ極値の当日は下落中であることが多いため、
+    # 「直近3日以内にスコアが買い閾値に達した + 当日反発確認」でエントリー
+    oversold_recent = (pd.Series(counter_scores, index=data.index)
+                       .rolling(window=3, min_periods=1).max() >= 5.0)
+
+    # 最終シグナル判定
+    buy_raw_c = oversold_recent & long_trend_ok & ~falling_knife & rebound_confirm
+    buy_signal_c = buy_raw_c & gates['buy_ok']
+
+    # 従来の売り（ダウ理論的な直近安値割れ ＋ スコア低下）
+    sell_signal_c = (counter_scores <= sell_threshold_c) & price_break_down
+
+    # ▼ 修正: 逆張りの「利益を伸ばす」利確シグナル
+    # 1. 利益確定: 過去5日以内にRSIが過熱圏に達しており、かつ今日「短期SMA」を下抜けた場合
+    recently_overbought = data['rsi'].rolling(window=5).max() >= rsi_upper
+    sma_break_down = (data['close'] < data['sma_short']) & (data['close'].shift(1) >= data['sma_short'].shift(1))
+    profit_take_signal = recently_overbought & sma_break_down
+
+    # 2. 早期撤退: エントリー後に勢いがなく、MACDがデッドクロスしてしまった場合
+    # MACDクロス単独では発火させず、価格が短期SMAを割っていることを必須にする
+    # （上昇トレンド中の一時的なモメンタム鈍化でのダマシ売りを防ぐ）
+    macd_cross_down_c = (data['macdh'] < 0) & (data['macdh'].shift(1) >= 0)
+
+    early_sell_signal_c = (profit_take_signal | macd_cross_down_c) & (data['close'] < data['sma_short'])
+
+    # --- 方針6: 強い上昇トレンド中の逆張り売り禁止 ---
+    # 長期EMAから+5%超乖離して上昇継続中の銘柄への過熱売りは
+    # 実測で10日後勝率21%・平均-14%（踏み上げられる）。
+    strong_uptrend_block = uptrend_momentum & (data['deviation'] > 5)
+
+    # --- 逆張りExitスコア（平均回帰達成度: #4実装） ---
+    counter_exit = np.zeros(len(data))
+    counter_exit += np.where((data['rsi'] > 50) & (data['rsi'].shift(1) <= 50), 1.5, 0)
+    counter_exit += np.where((data['close'] >= data['bbm']) & (data['close'].shift(1) < data['bbm'].shift(1)), 1.5, 0)
+    stoch_dk_cross = ((data['stoch_k'] < data['stoch_d'])
+                      & (data['stoch_k'].shift(1) >= data['stoch_d'].shift(1))
+                      & (data['stoch_k'] > 50))
+    counter_exit += np.where(stoch_dk_cross, 1.0, 0)
+    counter_exit += np.where((data['close'] >= data['sma_short']) & (data['close'].shift(1) < data['sma_short'].shift(1)), 1.0, 0)
+    counter_exit += np.where(data['rsi'] >= rsi_upper, 0.5, 0)
+    data['counter_exit_score'] = counter_exit
+
+    data['counter_score'] = counter_scores
+    # 逆張りSELLは「強さが残る状態からの反落」のみ許可
+    # (売られた後の売りは平均回帰と逆行する。実測 勝率32%→45%)
+    sell_raw_c = (sell_signal_c | early_sell_signal_c) & ~strong_uptrend_block
+    sell_final_c = sell_raw_c & gates['counter_sell_ok']
+    raw_signal = np.where(buy_raw_c, "BUY", np.where(sell_raw_c, "SELL", "HOLD"))
+    composite_signal = np.where(buy_signal_c, "BUY", np.where(sell_final_c, "SELL", "HOLD"))
+    return raw_signal, composite_signal
+
+
+def _compute_regime_signals(data, params, gates):
+    """レジームを判定し、該当する単独戦略のシグナルを選ぶ。"""
+    adx_col = next((col for col in data.columns if col.startswith('ADX')), None)
+    # --- レジーム判定 (ADX + BBスクイーズ) ---
+    bb_width_ma = data['bbb'].rolling(window=20).mean()
+    bb_in_squeeze = data['bbb'] < bb_width_ma * 0.8
+    bb_expanding = (data['bbb'] > data['bbb'].shift(1)) & bb_in_squeeze.shift(1, fill_value=False)
+    if adx_col:
+        adx_vals = data[adx_col]
+        regime_arr = np.where(adx_vals >= 25, 'TREND',
+                     np.where(bb_expanding, 'BREAKOUT',
+                     np.where(adx_vals < 20, 'COUNTER', 'NEUTRAL')))
+    else:
+        regime_arr = np.where(bb_expanding, 'BREAKOUT', 'COUNTER')
+    data['regime'] = regime_arr
+
+    trend_raw, trend_signal, _ = _compute_trend_signals(data, params, gates)
+    counter_raw, counter_signal = _compute_counter_signals(data, params, gates)
+    is_trend = data['regime'].isin(['TREND', 'BREAKOUT'])
+    is_counter = data['regime'] == 'COUNTER'
+    data['raw_signal'] = np.select([is_trend, is_counter], [trend_raw, counter_raw], default="HOLD")
+    data['composite_signal'] = np.select([is_trend, is_counter], [trend_signal, counter_signal], default="HOLD")
+
+    # レジーム切替の既存の指標列名を維持する
+    data['recent_high_r'] = data.pop('recent_high')
+    data['recent_low_r'] = data.pop('recent_low')
+    data['weekly_trend_up_r'] = data.pop('weekly_trend_up')
+
+
+def calculate_indicators_and_signals(data_hash, _data, params, strategy_type="トレンドフォロー"):
+    """技術指標とシグナルを計算する。data_hash は既存呼び出しとの互換用。"""
+    data = _data.copy()
+    # EMA（指数平滑移動平均）
+    data['sma_short'] = _ema(data['close'], length=params['short_window'])
+    data['sma_long']  = _ema(data['close'], length=params['long_window'])
+
+    # RSI
+    data['rsi'] = _rsi(data['close'], length=params['rsi_period'])
+
+    # MACD
+    macd_df = _macd(data['close'], fast=params['macd_fast'], slow=params['macd_slow'], signal=params['macd_signal'])
+    data['macd']  = macd_df['macd']
+    data['macdh'] = macd_df['macdh']
+    data['macds'] = macd_df['macds']
+
+    # ボリンジャーバンド
+    bb_df = _bbands(data['close'], length=params['bb_length'], std=params['bb_std'])
+    data['bbl'] = bb_df['bbl']
+    data['bbm'] = bb_df['bbm']
+    data['bbu'] = bb_df['bbu']
+    data['bbb'] = bb_df['bbb']
+    data['bbp'] = bb_df['bbp']
+
+    # ADX (トレンド強度)
+    _adx(data, length=14)
+
+    # 出来高の移動平均 (20日)
+    if 'volume' in data.columns:
+        data['vol_sma'] = data['volume'].rolling(window=20).mean()
+    else:
+        data['vol_sma'] = 0
+
+    # ストキャスティクス
+    _stoch(data, k=params['stoch_k'], d=params['stoch_d'])
+
+    # ATR（動的ストップロス用）
+    _atr(data)
+
+    # 長期EMA（構造的トレイル・レジーム検出用）
+    data['ema21'] = _ema(data['close'], length=21)
+    data['ema50'] = _ema(data['close'], length=50)
+    data['ema200'] = _ema(data['close'], length=200)
+
+    # 移動平均乖離率
+    if 'sma_long' in data.columns and not data['sma_long'].isnull().all() and not (data['sma_long'] == 0).any():
+        data['deviation'] = ((data['close'] - data['sma_long']) / data['sma_long']) * 100
+    else:
+        data['deviation'] = 0
+
+    data['volatility'] = data['close'].pct_change(fill_method=None).rolling(window=30).std()
+
+    # 商品クラス別ゲート (実測の負けパターン遮断。詳細は compute_signal_gates 参照)
+    ticker_class = params.get('ticker_class', TICKER_CLASS_PLAIN)
+    gates = compute_signal_gates(data, ticker_class)
+
+    if strategy_type == "トレンドフォロー":
+        raw_signal, composite_signal, ema_slope = _compute_trend_signals(data, params, gates)
+        data['raw_signal'] = raw_signal
+        data['composite_signal'] = composite_signal
+        data['ema_slope'] = ema_slope
+        # 利確はバックテスト側で判定する
+        data['exit_signal'] = "HOLD"
+    elif strategy_type == "逆張り":
+        data['raw_signal'], data['composite_signal'] = _compute_counter_signals(data, params, gates)
+    elif strategy_type == "押し目候補":
+        # 上昇トレンド (終値 > 200日単純平均) の中で RSI が売られ過ぎまで押した日。
+        # スイング用の BUY 候補専用チャンネルで、SELL は出さない (手仕舞いの優位性は
+        # 検証で確認できなかった: docs/signal_accuracy_2026-07.md 2026-11-08)。
+        # 4年バックフィル 10日エッジ (銘柄補正済み): +1.25pt (年別 +1.3/+1.2/+1.0/+1.7,
+        # IS≤2024 +1.22 / OOS2025〜 +1.28)、週あたり約2件。
+        # 隣接しきい値 RSI<40 は +0.68pt (2025年マイナス)、RSI<45 は -0.25pt と、
+        # 押しが深いほど良い単調な傾きがあり、<35 の優位性が偶然のしきい値でないことを支持する
+        data['sma200'] = data['close'].rolling(window=200).mean()
+        pullback_rsi = params.get('pullback_rsi', PULLBACK_RSI_MAX)
+        # 200 日線が未確定の間は押し目候補を発火させない
+        above_sma200 = data['close'] > data['sma200']
+        pull_raw = (above_sma200 & (data['rsi'] < pullback_rsi)).fillna(False).to_numpy()
+        data['raw_signal'] = np.where(pull_raw, "BUY", "HOLD")
+        data['composite_signal'] = np.where(pull_raw & gates['buy_ok'], "BUY", "HOLD")
+        # 押しの深さ (大きいほど深い)。履歴 CSV の score 列に記録する
+        data['pullback_score'] = pullback_rsi - data['rsi']
+    elif strategy_type == "レジーム切替":
+        _compute_regime_signals(data, params, gates)
+
+    # 戦略固有の指標やボラティリティの助走期間でも、基本指標が揃った行は使う
+    return data.dropna(subset=['close', 'sma_short', 'sma_long', 'rsi', 'atr'])
+
 
 def calculate_position_size(price, volatility, portfolio_value, strategy, params):
     if price <= 0 or portfolio_value <= 0: return 0
     if strategy == "固定リスク率 (Volatility Adjusted)":
-        if volatility == 0: return 0
+        if pd.isna(volatility) or volatility == 0:
+            return 0
         target_risk = params['target_risk']
         max_position_ratio = params['max_position_ratio']
         size_in_currency = (portfolio_value * target_risk) / volatility
@@ -858,9 +710,9 @@ def calculate_position_size(price, volatility, portfolio_value, strategy, params
         return (portfolio_value * fixed_ratio) / price
     return 0
 
-@st.cache_data
+
 def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippage, position_sizing_strategy, ps_params, strategy_type="トレンドフォロー", pyramid_threshold=0.10):
-    """バックテスト実行"""
+    """バックテストを実行する。data_hash は既存呼び出しとの互換用。"""
     portfolio = {'cash': initial_capital, 'shares': 0}
     portfolio_values = []
     trades = []
@@ -961,7 +813,8 @@ def backtest_strategy(data_hash, _data, initial_capital, commission_rate, slippa
                         stop_loss_price = buy_price * 0.95
                         trailing_stop_price = buy_price * 0.92
                     pyramid_count = 0
-                    exit_target_price = float(row.get('bbm', 0) or 0) if bar_mode == 'COUNTER' else 0.0
+                    bb_mid = row.get('bbm', 0.0)
+                    exit_target_price = float(bb_mid) if bar_mode == 'COUNTER' and pd.notna(bb_mid) else 0.0
                     trades.append({'date': _data.index[i], 'action': 'BUY', 'exit_reason': None,
                                    'shares': shares_to_buy, 'price': buy_price, 'value': cost,
                                    'pnl_pct': None, 'hold_days': None})

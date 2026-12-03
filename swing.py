@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from backtester import atr_series
+
 # 日次バッチ・バックフィル・アプリの候補一覧で共通のシグナル計算パラメータ。
 # 実績レポート (results/performance_report.txt) はこの設定のシグナルを計測している
 SIGNAL_PARAMS = {
@@ -65,17 +67,6 @@ def swing_settings(config: dict | None) -> dict:
         if key in merged:
             merged[key] = type(DEFAULT_SETTINGS[key])(value)
     return merged
-
-
-def atr_series(data: pd.DataFrame, length: int = 14) -> pd.Series:
-    """ATR (Wilder)。backtester._atr と同じ式 (あちらは Streamlit を import するため再実装)。"""
-    prev_close = data["close"].shift(1)
-    true_range = pd.concat([
-        data["high"] - data["low"],
-        (data["high"] - prev_close).abs(),
-        (data["low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return true_range.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
 
 
 def buy_streak(signals: pd.Series) -> int:

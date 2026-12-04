@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "run_id": "47212814851",
-  "generated_at": "2026-12-03T22:01:44.937Z",
+  "run_id": "47325504619",
+  "generated_at": "2026-12-04T11:29:13.965Z",
   "signals": [
     {
       "ticker": "NVDA",
@@ -189,11 +189,11 @@
       "price_as_of": "2026-12-03",
       "close_usd": "169.029999",
       "signal": "HOLD",
-      "rsi": 50.16,
-      "deviation": -1.1501,
+      "rsi": 51.05,
+      "deviation": -0.6278,
       "score": 1.583,
-      "adx": 10.39,
-      "ret_5d": 0.0022
+      "adx": 10.29,
+      "ret_5d": 0.0078
     },
     {
       "ticker": "QCOM",
@@ -201,11 +201,11 @@
       "price_as_of": "2026-12-03",
       "close_usd": "169.029999",
       "signal": "HOLD",
-      "rsi": 50.16,
-      "deviation": -1.1501,
+      "rsi": 51.05,
+      "deviation": -0.6278,
       "score": 0.0,
-      "adx": 10.39,
-      "ret_5d": 0.0022
+      "adx": 10.29,
+      "ret_5d": 0.0078
     },
     {
       "ticker": "QCOM",
@@ -213,11 +213,11 @@
       "price_as_of": "2026-12-03",
       "close_usd": "169.029999",
       "signal": "HOLD",
-      "rsi": 50.16,
-      "deviation": -1.1501,
-      "score": -15.164,
-      "adx": 10.39,
-      "ret_5d": 0.0022
+      "rsi": 51.05,
+      "deviation": -0.6278,
+      "score": -16.046,
+      "adx": 10.29,
+      "ret_5d": 0.0078
     },
     {
       "ticker": "MU",
@@ -696,7 +696,7 @@
       "rsi": 48.81,
       "deviation": -7.3194,
       "score": 0.842,
-      "adx": 32.09,
+      "adx": 32.13,
       "ret_5d": 0.1092
     },
     {
@@ -708,7 +708,7 @@
       "rsi": 48.81,
       "deviation": -7.3194,
       "score": 0.0,
-      "adx": 32.09,
+      "adx": 32.13,
       "ret_5d": 0.1092
     },
     {
@@ -720,7 +720,7 @@
       "rsi": 48.81,
       "deviation": -7.3194,
       "score": -13.812,
-      "adx": 32.09,
+      "adx": 32.13,
       "ret_5d": 0.1092
     },
     {

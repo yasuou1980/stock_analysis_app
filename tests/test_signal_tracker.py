@@ -4,9 +4,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import batch_runner  # noqa: E402
 import signal_tracker  # noqa: E402
 
 
@@ -61,6 +63,59 @@ def test_rows_without_new_fields_are_accepted(tmp_path):
     hist = signal_tracker.load_history(tmp_path)
     assert len(hist) == 1
     assert np.isnan(hist.iloc[0]["score"])
+
+
+@pytest.mark.parametrize("run_date, expected", [
+    ("2026-11-28", "2026-11-27"),  # 土曜
+    ("2026-11-29", "2026-11-27"),  # 日曜
+    ("2026-11-30", "2026-11-27"),  # 月曜
+    ("2026-12-01", "2026-11-30"),  # 火曜
+])
+def test_backfill_legacy_text_uses_previous_weekday(tmp_path, run_date, expected):
+    (tmp_path / f"signals_{run_date}.txt").write_text(
+        "【トレンドフォロー】\n  NVDA   🟢 BUY   100.00    60.0    +5.00%\n", encoding="utf-8",
+    )
+
+    signal_tracker.backfill_from_text(tmp_path)
+
+    row = signal_tracker.load_history(tmp_path).iloc[0]
+    assert (row.signal_date, row.ticker, row.signal, row.close) == (expected, "NVDA", "BUY", 100.0)
+
+
+def test_backfill_header_date_keeps_new_bar_with_unchanged_close(tmp_path):
+    line = "【トレンドフォロー】\n  NVDA   ⚪ HOLD   100.00    60.0    +5.00%\n"
+    for run_date in ("2026-11-28", "2026-11-29"):
+        (tmp_path / f"signals_{run_date}.txt").write_text(line, encoding="utf-8")
+    (tmp_path / "signals_2026-11-30.txt").write_text(
+        "  データ日付 (signal_date): 2026-11-30\n" + line, encoding="utf-8",
+    )
+
+    history = signal_tracker.backfill_from_text(tmp_path)
+
+    assert sorted(history["signal_date"]) == ["2026-11-27", "2026-11-30"]
+
+
+def test_backfill_round_trips_mixed_signal_dates_and_keeps_existing_history(tmp_path):
+    run_date = "2026-11-30"
+    rows = [
+        _batch_row(run_date=run_date, signal_date="2026-11-27"),
+        _batch_row(run_date=run_date, ticker="BRK-B", signal_date="2026-11-30",
+                   rsi=np.nan, deviation=np.nan),
+        _batch_row(run_date=run_date, ticker="SPY", signal_date="2026-11-30"),
+    ]
+    batch_runner.save_to_text(tmp_path, run_date, rows, [])
+    report = tmp_path / "signals_2026-11-30.txt"
+    assert "データ日付 (signal_date): 2026-11-27, 2026-11-30" in report.read_text(encoding="utf-8")
+    signal_tracker.ingest([dict(rows[2], close=103.0)], tmp_path)
+
+    history = signal_tracker.backfill_from_text(tmp_path).set_index("ticker")
+
+    assert history["signal_date"].to_dict() == {
+        "NVDA": "2026-11-27", "BRK-B": "2026-11-30", "SPY": "2026-11-30",
+    }
+    assert history.loc["BRK-B", ["rsi", "deviation"]].isna().all()
+    assert history.loc["SPY", "close"] == 103.0
+    assert history.loc["SPY", "score"] == 6.2
 
 
 def test_summarize_by_version_splits_on_boundaries():

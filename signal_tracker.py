@@ -58,12 +58,6 @@ LOGIC_VERSIONS = [
     ("2026-09-03", "v7 SELLをインバース型限定に統一 (G7, 4年バックフィル検証)"),
 ]
 
-_TXT_LINE_RE = re.compile(
-    r"^\s+([A-Z]+)\s+(🟢 BUY|🔴 SELL|⚪ HOLD)\s+([\d.]+)\s+([\d.]+)\s+([+\-][\d.]+)%"
-)
-_SIGNAL_MAP = {"🟢 BUY": "BUY", "🔴 SELL": "SELL", "⚪ HOLD": "HOLD"}
-
-
 # ---------------------------------------------------------------------------
 # 履歴 CSV の読み書き
 # ---------------------------------------------------------------------------
@@ -131,35 +125,56 @@ def ingest(rows: list[dict], results_dir: Path = RESULTS_DIR_DEFAULT) -> int:
 # ---------------------------------------------------------------------------
 # 既存テキストレポートからのバックフィル
 # ---------------------------------------------------------------------------
+_TXT_DATE = r"\d{4}-\d{2}-\d{2}"
+_TXT_DATE_HEADER = "データ日付 (signal_date):"
+_TXT_LINE_RE = re.compile(
+    r"^\s+(\S+)\s+(🟢 BUY|🔴 SELL|⚪ HOLD)\s+([\d.]+|nan)\s+([\d.]+|nan)"
+    rf"\s+([+\-][\d.]+%|N/A)(?:\s+({_TXT_DATE}))?\s*$"
+)
+_SIGNAL_MAP = {"🟢 BUY": "BUY", "🔴 SELL": "SELL", "⚪ HOLD": "HOLD"}
+
+
 def backfill_from_text(results_dir: Path = RESULTS_DIR_DEFAULT) -> pd.DataFrame:
     """results/signals_*.txt を解析して履歴 CSV を再構築する。
 
-    旧フォーマットには signal_date (データの日付) が無く実行日のみのため、
-    - 全銘柄の終値が前回と同一の実行 (休場日の再実行) を除外し、
-    - signal_date = 実行日の前日 (米国市場の終値確定日) として近似する。
+    データ日付は行、ヘッダの順で参照する。旧形式は終値パネルが前回と
+    同じ実行を省き、実行日より前の平日をデータ日付として近似する。
     """
     rows = []
     for path in sorted(results_dir.glob("signals_*.txt")):
-        m = re.search(r"signals_(\d{4}-\d{2}-\d{2})", path.name)
+        m = re.search(rf"signals_({_TXT_DATE})", path.name)
         if not m:
             continue
         run_date = m.group(1)
+        header_dates = None
+        header_date = None
         strategy = None
         for line in path.read_text(encoding="utf-8").splitlines():
-            sm = re.match(r"【(.+)】", line.strip())
+            stripped = line.strip()
+            if stripped.startswith(_TXT_DATE_HEADER):
+                header_dates = stripped.removeprefix(_TXT_DATE_HEADER).strip()
+                if re.fullmatch(_TXT_DATE, header_dates):
+                    header_date = header_dates
+                continue
+            sm = re.match(r"【(.+)】", stripped)
             if sm:
                 strategy = sm.group(1)
                 continue
             lm = _TXT_LINE_RE.match(line)
             if lm and strategy:
+                ticker, signal, close, rsi, deviation, row_date = lm.groups()
+                signal_date = row_date or header_date
+                if header_dates is not None and signal_date is None:
+                    continue  # データ日付が複数あるレポートでは行の日付が必要
                 rows.append({
                     "run_date": run_date,
-                    "ticker": lm.group(1),
+                    "signal_date": signal_date,
+                    "ticker": ticker,
                     "strategy": strategy,
-                    "signal": _SIGNAL_MAP[lm.group(2)],
-                    "close": float(lm.group(3)),
-                    "rsi": float(lm.group(4)),
-                    "deviation": float(lm.group(5)),
+                    "signal": _SIGNAL_MAP[signal],
+                    "close": float(close),
+                    "rsi": float(rsi),
+                    "deviation": np.nan if deviation == "N/A" else float(deviation.removesuffix("%")),
                 })
 
     if not rows:
@@ -168,29 +183,28 @@ def backfill_from_text(results_dir: Path = RESULTS_DIR_DEFAULT) -> pd.DataFrame:
 
     df = pd.DataFrame(rows)
 
-    # 休場日 (土日・祝日) の実行を除外: 終値パネルが前回保持分と完全一致なら新データなし
+    # 終値による休場日の推定はデータ日付のない旧形式にだけ適用する。
     kept_dates = []
     prev_panel = None
-    for d in sorted(df["run_date"].unique()):
-        panel = (df[df["run_date"] == d]
-                 .pivot_table(index="ticker", columns="strategy", values="close")
+    for run_date, report in df.groupby("run_date", sort=True):
+        panel = (report.pivot_table(index="ticker", columns="strategy", values="close")
                  .sort_index())
         if prev_panel is not None and panel.equals(prev_panel):
             continue
-        kept_dates.append(d)
+        kept_dates.append(run_date)
         prev_panel = panel
 
-    df = df[df["run_date"].isin(kept_dates)].copy()
-    # データの日付 ≒ 実行日の前日 (JST 朝の実行時点で確定している米国市場の終値)
-    df["signal_date"] = (pd.to_datetime(df["run_date"]) - pd.Timedelta(days=1)).dt.strftime("%Y-%m-%d")
-    df = df.reindex(columns=HISTORY_COLUMNS)
+    known_dates = df["signal_date"].notna()
+    legacy = df.loc[~known_dates & df["run_date"].isin(kept_dates)].copy()
+    legacy["signal_date"] = (pd.to_datetime(legacy["run_date"]) - pd.offsets.BDay()).dt.strftime("%Y-%m-%d")
+    restored = pd.concat([legacy, df.loc[known_dates]], ignore_index=True).reindex(columns=HISTORY_COLUMNS)
 
-    # 既存履歴とマージ (実測の signal_date を持つ新形式の行を優先)
+    # 同じキーでは既存履歴を優先し、テキスト同士なら実測日付を持つ行を優先する。
     hist = load_history(results_dir)
-    merged = pd.concat([df, hist], ignore_index=True)
+    merged = pd.concat([restored, hist], ignore_index=True)
     merged = merged.drop_duplicates(subset=["signal_date", "ticker", "strategy"], keep="last")
     save_history(merged, results_dir)
-    logger.info(f"バックフィル完了: {len(kept_dates)} 営業日 / {len(merged)} 行")
+    logger.info(f"バックフィル完了: {restored['signal_date'].nunique()} 営業日 / {len(merged)} 行")
     return merged
 
 

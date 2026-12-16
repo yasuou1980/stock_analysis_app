@@ -11,7 +11,9 @@ import threading
 import time
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -58,6 +60,15 @@ def _discard_yfinance_state():
         logger.warning(f"Could not reset yfinance shared state: {e}")
 
 
+@dataclass
+class _DownloadJob:
+    fn: Callable
+    deadline: float
+    future: Future = field(default_factory=Future)
+    started_at: float | None = None
+    completed_at: float = float("inf")
+
+
 class _DownloadWorker:
     """ジョブを1本の daemon スレッドで順に実行する。ハングしたスレッドは差し替えられる。
 
@@ -67,28 +78,47 @@ class _DownloadWorker:
 
     def __init__(self):
         self._queue = queue.SimpleQueue()
-        self._lock = threading.Lock()
+        self._changed = threading.Condition()
         self._thread = None  # 現役のスレッド
-        self._running = None  # 現役のスレッドが実行中の Future
+        self._running: _DownloadJob | None = None
 
-    def submit(self, fn) -> tuple[Future, threading.Event]:
-        """fn をキューに積み、(結果の Future, 実行開始を知らせる Event) を返す。"""
-        future, started = Future(), threading.Event()
-        with self._lock:
-            self._queue.put((future, started, fn))
+    def submit(self, fn, deadline: float) -> _DownloadJob:
+        job = _DownloadJob(fn, deadline)
+        with self._changed:
+            self._queue.put(job)
             if self._thread is None:
                 self._start_thread()
-        return future, started
+        return job
 
-    def abandon(self, future: Future):
-        """future を実行中のスレッドを見捨て、未開始のジョブは新しいスレッドに引き継ぐ。"""
-        with self._lock:
-            if self._running is not future or future.done():
-                return
-            logger.warning("Abandoning a hung yfinance worker thread")
-            _discard_yfinance_state()
-            self._running = None
-            self._start_thread()
+    def wait_for_start(self, job: _DownloadJob) -> float | None:
+        with self._changed:
+            while job.started_at is None:
+                now = time.monotonic()
+                remaining = job.deadline - now
+                if remaining <= 0:
+                    job.future.cancel()
+                    return None
+                if self._running is not None:
+                    # 元の呼び出しが期限切れでも、後続の要求がハングから回復できる。
+                    until_timeout = self._running.started_at + _DOWNLOAD_TIMEOUT_SEC - now
+                    if until_timeout <= 0:
+                        self._replace_thread()
+                    else:
+                        remaining = min(remaining, until_timeout)
+                self._changed.wait(remaining)
+            return job.started_at
+
+    def abandon_if_overdue(self, job: _DownloadJob):
+        with self._changed:
+            if self._running is job and time.monotonic() >= job.started_at + _DOWNLOAD_TIMEOUT_SEC:
+                self._replace_thread()
+
+    def _replace_thread(self):
+        """ロック保持中に、実行中のスレッドを見捨ててキューを引き継ぐ。"""
+        logger.warning("Abandoning a hung yfinance worker thread")
+        _discard_yfinance_state()
+        self._running = None
+        self._start_thread()
 
     def _start_thread(self):
         self._thread = threading.Thread(target=self._run, name="yf-download", daemon=True)
@@ -97,20 +127,32 @@ class _DownloadWorker:
     def _run(self):
         me = threading.current_thread()
         while True:
-            future, started, fn = self._queue.get()
-            with self._lock:
-                if not future.set_running_or_notify_cancel():
-                    continue  # 待っている間に呼び出し元が諦めた
-                self._running = future
-            started.set()
+            job = self._queue.get()
+            with self._changed:
+                started_at = time.monotonic()
+                if started_at >= job.deadline:
+                    job.future.cancel()
+                if not job.future.set_running_or_notify_cancel():
+                    continue
+                job.started_at = started_at
+                self._running = job
+                self._changed.notify_all()
+            result, error = None, None
             try:
-                future.set_result(fn())
-            except BaseException as e:
-                future.set_exception(e)
-            with self._lock:
+                result = job.fn()
+            except BaseException as exc:
+                error = exc
+            with self._changed:
+                job.completed_at = time.monotonic()
+                if error is None:
+                    job.future.set_result(result)
+                else:
+                    job.future.set_exception(error)
                 if self._thread is not me:
                     return  # 見捨てられた後は次のジョブを取らずに終了
                 self._running = None
+                self._changed.notify_all()
+            del job, result, error
 
 
 _YF_EXECUTOR = _DownloadWorker()
@@ -167,22 +209,26 @@ def drop_unfinished_bar(data: pd.DataFrame, now: datetime | None = None,
 
 def _download_in_worker(ticker, start, end, deadline):
     """専用スレッドで yf.download を実行する。deadline は time.monotonic() 基準。"""
-    future, started = _YF_EXECUTOR.submit(functools.partial(
+    worker = _YF_EXECUTOR
+    job = worker.submit(functools.partial(
         yf.download, ticker, start=start, end=end,
         auto_adjust=True, progress=False, threads=False,
-    ))
-    # 順番待ちのまま時間切れなら取り消す (後から実行させない)。
-    # cancel() が False なら、ちょうど実行が始まったところ
-    if not started.wait(max(0, deadline - time.monotonic())) and future.cancel():
+    ), deadline)
+    started_at = worker.wait_for_start(job)
+    if started_at is None:
         raise TimeoutError(f"Timed out waiting for the download worker ({ticker})")
-    timeout = max(0, min(_DOWNLOAD_TIMEOUT_SEC, deadline - time.monotonic()))
+    timeout_at = min(started_at + _DOWNLOAD_TIMEOUT_SEC, deadline)
     try:
-        return future.result(timeout=timeout)
+        result = job.future.result(timeout=max(0, timeout_at - time.monotonic()))
     except FutureTimeoutError:
-        if future.done():  # 直後に完了した / ダウンロード自体が TimeoutError を送出した
-            return future.result()
-        _YF_EXECUTOR.abandon(future)
-        raise TimeoutError(f"Download of {ticker} timed out after {timeout:.0f}s") from None
+        if job.future.done() and job.completed_at <= timeout_at:
+            return job.future.result()
+    else:
+        # 呼び出し側が目覚める前に、期限を過ぎた結果が届いていることがある。
+        if job.completed_at <= timeout_at:
+            return result
+    worker.abandon_if_overdue(job)
+    raise TimeoutError(f"Download of {ticker} timed out after {timeout_at - started_at:.0f}s") from None
 
 
 def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
@@ -215,6 +261,8 @@ def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
             if time.monotonic() + wait >= deadline:
                 break
             time.sleep(wait)
+        if time.monotonic() >= deadline:
+            break
 
         try:
             data = _download_in_worker(ticker, yf_start, yf_end, deadline)

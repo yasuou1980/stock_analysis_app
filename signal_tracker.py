@@ -610,21 +610,23 @@ def _extract_dict_base(base: dict | None, signal: str) -> tuple[float, float]:
 
 def _compute_onset_edge(
     valid: pd.DataFrame,
-    fwd_col: str,
-    base_fwd_col: str,
-    base_win_col: str,
+    horizon: int,
+    base_prefix: str = "base",
 ) -> tuple[float, float, float, float, int, int]:
     """onset ごとの基準列から (base_win_rate, base_avg_pct, edge_win_rate, edge_avg_pct, edge_n, excluded_n) を計算する。
 
-    基準が欠ける onset はエッジ計算から除外し、除外件数を返す。
+    基準が欠けるか、比較期間が異なる onset はエッジ計算から除外する。
     """
+    base_fwd_col = f"{base_prefix}_fwd_{horizon}d"
+    base_win_col = f"{base_prefix}_win_{horizon}d"
+    same_end_date = valid.get(f"same_end_date_{horizon}d", True)
     total_n = len(valid)
-    matched = valid[valid[base_fwd_col].notna() & valid[base_win_col].notna()]
+    matched = valid[same_end_date & valid[base_fwd_col].notna() & valid[base_win_col].notna()]
     edge_n = len(matched)
     excluded_n = total_n - edge_n
     if edge_n == 0:
         return np.nan, np.nan, np.nan, np.nan, 0, excluded_n
-    fwd_vals = matched[fwd_col]
+    fwd_vals = matched[f"fwd_{horizon}d"]
     base_fwd = matched[base_fwd_col]
     base_win = matched[base_win_col]
     base_win_rate = float(100.0 * base_win.mean())
@@ -707,15 +709,24 @@ def compute_onset_performance(
       単純保有フォワードリターン平均 / 勝率 (SELL は符号反転・厳密下落率)
     - base_all_fwd_{n}d / base_all_win_{n}d: 全銘柄×同 signal_date の
       単純保有フォワードリターン平均 / 勝率 (全30銘柄基準の併記用)
+    - same_end_date_{n}d: onset と同日付基準の保有終了日が一致するか
     """
+    return _compute_onset_performance(hist, horizons, split_events)
+
+
+def _compute_onset_performance(hist, horizons, split_events, *, price_history=None) -> pd.DataFrame:
     if hist.empty:
         return pd.DataFrame()
 
     hist = hist.copy()
     hist["signal_date"] = pd.to_datetime(hist["signal_date"])
 
-    px = _price_panel(hist, split_events=split_events)
-    cls_panel = _ticker_class_panel(hist, px.index, px.columns)
+    if price_history is None:
+        price_history = hist
+    else:
+        price_history = price_history.assign(signal_date=pd.to_datetime(price_history["signal_date"]))
+    px = _price_panel(price_history, split_events=split_events)
+    cls_panel = _ticker_class_panel(price_history, px.index, px.columns)
 
     onsets = []
     for (strategy, ticker), g in hist.groupby(["strategy", "ticker"]):
@@ -750,18 +761,22 @@ def compute_onset_performance(
     series_cache = {t: px[t].dropna() for t in out["ticker"].unique() if t in px.columns}
     for n in horizons:
         vals = []
+        base_end_dates = px.index.to_series().shift(-n)
+        same_end_date = np.zeros(len(out), dtype=bool)
         for r in out.itertuples():
             s = series_cache.get(r.ticker)
             if s is None or s.empty:
                 vals.append(np.nan)
                 continue
-            i = s.index.searchsorted(r.signal_date, side="right") - 1
-            if i < 0 or i + n >= len(s):
+            i = s.index.searchsorted(r.signal_date)
+            if i == len(s) or s.index[i] != r.signal_date or i + n >= len(s):
                 vals.append(np.nan)
                 continue
             ret = s.iloc[i + n] / s.iloc[i] - 1
             vals.append(ret if r.signal == "BUY" else -ret)
+            same_end_date[r.Index] = s.index[i + n] == base_end_dates.at[r.signal_date]
         out[f"fwd_{n}d"] = vals
+        out[f"same_end_date_{n}d"] = same_end_date
 
         fwd_panel = px.shift(-n) / px - 1
         all_avg, all_up, all_down = _daily_forward_stats(fwd_panel)
@@ -824,7 +839,7 @@ def compute_suppressed_performance(
         return pd.DataFrame()
     shadow["actual_signal"] = shadow["signal"]
     shadow["signal"] = shadow["raw_signal"]
-    onsets = compute_onset_performance(shadow, horizons, split_events=split_events)
+    onsets = _compute_onset_performance(shadow, horizons, split_events, price_history=hist)
     if onsets.empty:
         return onsets
     return onsets[onsets["actual_signal"] != onsets["signal"]].reset_index(drop=True)
@@ -838,7 +853,7 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
        ある場合、それを主基準としてエッジを計算する:
        - `edge_avg_pct` = onset ごとの (リターン − クラス・日付基準) の平均 (pt)
        - `edge_win_rate` = 基準あり onset 群の勝率 − 対応する基準勝率の平均 (pt)
-       - 同日付・同クラスの基準が欠ける onset はエッジ計算から除外し、
+       - 基準が欠けるか、保有終了日が異なる onset はエッジ計算から除外し、
          `edge_n` (計算対象件数) と `edge_excluded_n` (除外件数) を記録する。
     2. 上記列が無い旧形式の onsets では、`base_rates` 引数 (compute_base_rates の戻り値) を
        使う後方互換パスにフォールバックする (BUY="buy" / SELL="sell"、対象群欠損時は NaN、
@@ -858,6 +873,7 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
             vals = valid[fwd_col]
             win_rate = 100.0 * (vals > 0).mean()
             avg_pct = 100.0 * vals.mean()
+            horizon_base = base_rates.get(n) if base_rates else None
 
             base_fwd_col = f"base_fwd_{n}d"
             base_win_col = f"base_win_{n}d"
@@ -869,9 +885,8 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
                     edge_avg_pct,
                     edge_n,
                     edge_excluded_n,
-                ) = _compute_onset_edge(valid, fwd_col, base_fwd_col, base_win_col)
+                ) = _compute_onset_edge(valid, n)
             else:
-                horizon_base = base_rates.get(n) if base_rates else None
                 if horizon_base is None:
                     base = None
                 elif "buy" in horizon_base or "sell" in horizon_base:
@@ -902,9 +917,9 @@ def summarize(onsets: pd.DataFrame, horizons=HORIZONS, base_rates: dict | None =
                     all_edge_avg_pct,
                     all_edge_n,
                     all_edge_excluded_n,
-                ) = _compute_onset_edge(valid, fwd_col, all_fwd_col, all_win_col)
-            elif base_rates and n in base_rates:
-                all_base_win_rate, all_base_avg_pct = _extract_dict_base(base_rates[n], signal)
+                ) = _compute_onset_edge(valid, n, base_prefix="base_all")
+            elif horizon_base and "avg_pct" in horizon_base:
+                all_base_win_rate, all_base_avg_pct = _extract_dict_base(horizon_base, signal)
                 all_edge_win_rate = win_rate - all_base_win_rate
                 all_edge_avg_pct = avg_pct - all_base_avg_pct
                 all_edge_n = len(valid)
@@ -1010,8 +1025,9 @@ def write_report(
     lines.append("")
     lines.append("※ SELL の勝率は「シグナル後に価格が下落した割合」")
     lines.append("※ 直近のシグナルはホライズン分の将来データが揃うまで集計対象外")
-    lines.append("※ ベース/エッジ (主) = 各 onset の商品クラス×同日付の単純保有基準 (SELL は符号反転・下落率、基準欠損時は除外)")
+    lines.append("※ ベース/エッジ (主) = 各 onset の商品クラス×同日付の単純保有基準 (SELL は符号反転・下落率)")
     lines.append("※ 全30基準 (併記) = 同日付の全銘柄単純保有基準に対する勝率差 / 平均差")
+    lines.append("※ 基準の欠損または保有終了日の不一致はエッジ集計から除外")
 
     def _fmt_edge_tail(r) -> str:
         base_str = f"{r.base_win_rate:>6.1f}%" if pd.notna(r.base_win_rate) else f"{'-':>7}"
@@ -1021,7 +1037,7 @@ def write_report(
             all_str = f"{r.all_edge_win_rate:>+6.1f}pt / {r.all_edge_avg_pct:>+7.2f}pt"
         else:
             all_str = f"{'-':>8} / {'-':>9}"
-        excl_note = f" (基準欠損除外:{r.edge_excluded_n}件)" if getattr(r, "edge_excluded_n", 0) > 0 else ""
+        excl_note = f" (比較対象外:{r.edge_excluded_n}件)" if r.edge_excluded_n > 0 else ""
         return f"{base_str} {edge_w_str} {r.avg_pct:>+7.2f}% {edge_a_str}   {all_str}{excl_note}"
 
     if summary.empty:

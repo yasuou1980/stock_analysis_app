@@ -1102,7 +1102,7 @@ def test_missing_class_date_base_excluded_from_edge_with_count():
 
 
 def test_write_report_shows_all30_reference_and_excluded_note(tmp_path, monkeypatch):
-    """write_report に全30基準列と基準欠損除外件数の注記が出力される"""
+    """全30基準と、基準欠損・保有終了日の不一致を除外した件数が出力される。"""
     dates = pd.bdate_range("2026-05-01", periods=14)
     rows = []
     for i, d in enumerate(dates):
@@ -1126,4 +1126,87 @@ def test_write_report_shows_all30_reference_and_excluded_note(tmp_path, monkeypa
     path = signal_tracker.write_report(tmp_path)
     text = path.read_text(encoding="utf-8")
     assert "全30基準" in text
-    assert "基準欠損除外:1件" in text
+    assert "比較対象外:2件" in text
+
+
+def test_unpriced_onset_does_not_use_previous_close():
+    dates = pd.bdate_range("2026-05-01", periods=3)
+    hist = pd.DataFrame([
+        (dates[0], "A", "trend", "BUY", 100.0),
+        (dates[1], "A", "trend", "HOLD", 110.0),
+        (dates[2], "A", "trend", "BUY", np.nan),
+        (dates[0], "B", "trend", "HOLD", 100.0),
+        (dates[1], "B", "trend", "BUY", np.nan),
+        (dates[2], "B", "trend", "HOLD", 150.0),
+        (dates[1], "C", "trend", "HOLD", 100.0),
+        (dates[2], "C", "trend", "BUY", 120.0),
+    ], columns=["signal_date", "ticker", "strategy", "signal", "close"])
+
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(1,))
+    assert onsets.loc[onsets["ticker"] == "B", "base_fwd_1d"].iloc[0] == pytest.approx(0.2)
+    assert onsets.loc[onsets["fwd_1d"].notna(), "ticker"].tolist() == ["A"]
+    result = signal_tracker.summarize(onsets, horizons=(1,)).iloc[0]
+    assert result["n"] == result["edge_n"] == result["all_edge_n"] == 1
+    assert result["edge_excluded_n"] == result["all_edge_excluded_n"] == 0
+
+
+def test_edge_excludes_onset_when_forward_dates_differ_from_baseline():
+    dates = pd.bdate_range("2026-05-01", periods=6)
+    hist = pd.DataFrame([
+        (dates[0], "A", "trend", "BUY", 100.0),
+        (dates[2], "A", "trend", "HOLD", 110.0),
+        (dates[3], "A", "trend", "BUY", 100.0),
+        (dates[4], "A", "trend", "HOLD", 105.0),
+        (dates[5], "A", "trend", "HOLD", 120.0),
+        *((d, "B", "trend", "HOLD", p) for d, p in zip(dates, [100., 95., 90., 100., 105., 120.])),
+    ], columns=["signal_date", "ticker", "strategy", "signal", "close"])
+
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(2,))
+    # A の初回は銘柄の2本後が day 3、同日付基準の2営業日後が day 2。
+    assert onsets["fwd_2d"].tolist() == pytest.approx([0.0, 0.2])
+    assert onsets["base_fwd_2d"].tolist() == pytest.approx([0.0, 0.2])
+    assert onsets["base_win_2d"].tolist() == pytest.approx([0.5, 1.0])
+
+    result = signal_tracker.summarize(onsets, horizons=(2,)).iloc[0]
+    assert result["n"] == 2
+    assert result["edge_n"] == result["all_edge_n"] == 1
+    assert result["edge_excluded_n"] == result["all_edge_excluded_n"] == 1
+    assert result["edge_win_rate"] == result["all_edge_win_rate"] == pytest.approx(0.0)
+
+
+def test_suppressed_base_includes_other_tickers_without_raw_signal():
+    dates = pd.bdate_range("2026-09-03", periods=2)
+    hist = pd.DataFrame([
+        (dates[0], "A", "trend", "HOLD", "SELL", 100.0, "plain"),
+        (dates[1], "A", "trend", "HOLD", "HOLD", 90.0, "plain"),
+        (dates[0], "B", "trend", "HOLD", np.nan, 100.0, "plain"),
+        (dates[1], "B", "trend", "HOLD", np.nan, 55.0, "plain"),
+        (dates[0], "C", "trend", "HOLD", np.nan, 100.0, "inverse_lev"),
+        (dates[1], "C", "trend", "HOLD", np.nan, 80.0, "inverse_lev"),
+    ], columns=["signal_date", "ticker", "strategy", "signal", "raw_signal", "close", "ticker_class"])
+
+    suppressed = signal_tracker.compute_suppressed_performance(
+        hist, horizons=(1,), split_events={"B": {dates[1]: 2.0}},
+    )
+    assert suppressed["ticker"].tolist() == ["A"]
+    onset = suppressed.iloc[0]
+    assert onset["fwd_1d"] == pytest.approx(0.10)
+    assert onset["base_fwd_1d"] == pytest.approx(0.0)
+    assert onset["base_win_1d"] == pytest.approx(1 / 2)
+    assert onset["base_all_fwd_1d"] == pytest.approx(0.20 / 3)
+    assert onset["base_all_win_1d"] == pytest.approx(2 / 3)
+
+
+def test_summarize_legacy_group_rates_without_overall_rates():
+    onsets = pd.DataFrame({"strategy": ["trend", "trend"], "signal": ["BUY", "SELL"],
+                           "fwd_1d": [0.1, 0.2]})
+    base_rates = {1: {"buy": {"up_rate": 60.0, "avg_pct": 1.0},
+                     "sell": {"up_rate": 70.0, "down_rate": 25.0, "avg_pct": -3.0}}}
+
+    result = signal_tracker.summarize(onsets, horizons=(1,), base_rates=base_rates).set_index("signal")
+
+    assert result["edge_win_rate"].to_dict() == {"BUY": 40.0, "SELL": 75.0}
+    assert result["edge_avg_pct"].to_dict() == {"BUY": 9.0, "SELL": 17.0}
+    assert result["all_edge_win_rate"].isna().all()
+    assert result["all_edge_n"].eq(0).all()
+    assert result["all_edge_excluded_n"].eq(1).all()

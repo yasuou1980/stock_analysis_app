@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -121,6 +122,109 @@ def test_queued_request_moves_to_new_worker(yahoo, monkeypatch):
     assert isinstance(hung.error, data_loader.DataFetchError)
     assert len(waiting.data) == 1
     assert yahoo.calls == ["HANG", "BBB"]
+
+
+def test_request_that_starts_near_deadline_keeps_worker(yahoo, monkeypatch):
+    monkeypatch.setattr(data_loader, "_DOWNLOAD_TIMEOUT_SEC", 5)
+    worker = data_loader._YF_EXECUTOR
+    submit = worker.submit
+    queued = threading.Event()
+    release_first = threading.Event()
+    first_entered = threading.Event()
+
+    def submit_and_signal(*args, **kwargs):
+        result = submit(*args, **kwargs)
+        queued.set()
+        return result
+
+    def download(ticker, **kwargs):
+        if ticker == "FIRST":
+            first_entered.set()
+            release_first.wait(5)
+        return yahoo(ticker, **kwargs)
+
+    monkeypatch.setattr(data_loader.yf, "download", download)
+    first = Background("FIRST")
+    try:
+        assert first_entered.wait(2)
+        monkeypatch.setattr(worker, "submit", submit_and_signal)
+        monkeypatch.setattr(data_loader, "_FETCH_DEADLINE_SEC", 0.5)
+        short = Background("HANG-SHORT")
+        assert queued.wait(2)
+        release_first.set()
+        assert yahoo.entered.wait(2)
+        short.join(2)
+        assert isinstance(short.error, data_loader.DataFetchError)
+    finally:
+        release_first.set()
+        yahoo.release()
+        first.join(2)
+
+    assert len(first.data) == 1
+    monkeypatch.setattr(data_loader, "_FETCH_DEADLINE_SEC", 5)
+    assert len(_fetch("NEXT")) == 1
+    assert yahoo.calls == ["FIRST", "HANG-SHORT", "NEXT"]
+    assert len(set(yahoo.threads)) == 1
+
+
+def test_later_request_recovers_if_expired_callers_download_hangs(yahoo, monkeypatch):
+    monkeypatch.setattr(data_loader, "_DOWNLOAD_TIMEOUT_SEC", 0.75)
+    monkeypatch.setattr(data_loader, "_FETCH_DEADLINE_SEC", 0.2)
+    resets = []
+    monkeypatch.setattr(data_loader, "_discard_yfinance_state", lambda: resets.append(time.monotonic()))
+
+    with pytest.raises(data_loader.DataFetchError, match="timed out"):
+        _fetch("HANG-SHORT")
+    resets_before_full_timeout = resets.copy()
+    monkeypatch.setattr(data_loader, "_FETCH_DEADLINE_SEC", 2)
+    assert len(_fetch("NEXT")) == 1
+    assert resets_before_full_timeout == []
+    assert len(resets) == 1
+    assert yahoo.calls == ["HANG-SHORT", "NEXT"]
+    assert yahoo.threads[0] is not yahoo.threads[1]
+
+
+def test_retry_does_not_submit_if_sleep_crosses_deadline(yahoo, monkeypatch):
+    elapsed = 0
+    waits = []
+
+    def sleep(seconds):
+        nonlocal elapsed
+        waits.append(seconds)
+        elapsed += seconds + 10  # OS のスケジューリングで起床が期限を過ぎた状況
+
+    monkeypatch.setattr(data_loader, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(data_loader, "_RETRY_WAIT_SEC", 2)
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args)
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(data_loader, "_download_in_worker", unavailable)
+    with pytest.raises(data_loader.DataFetchError, match="unavailable"):
+        _fetch("AAA")
+
+    assert waits == [2]
+    assert len(calls) == 1
+
+
+def test_result_completed_after_fetch_deadline_is_discarded(yahoo, monkeypatch):
+    elapsed = 0.0
+    monkeypatch.setattr(data_loader, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(data_loader, "_DOWNLOAD_TIMEOUT_SEC", 10)
+
+    def download(ticker, **kwargs):
+        nonlocal elapsed
+        # 呼び出し側が再開する前に、全体期限を過ぎた結果が届く。
+        elapsed = 6.0
+        return yahoo(ticker, **kwargs)
+
+    monkeypatch.setattr(data_loader.yf, "download", download)
+    with pytest.raises(data_loader.DataFetchError, match="timed out"):
+        _fetch("LATE")
+
+    assert yahoo.calls == ["LATE"]
 
 
 def test_deadline_bounds_whole_fetch_including_retries(yahoo, monkeypatch):

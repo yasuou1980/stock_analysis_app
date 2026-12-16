@@ -29,31 +29,17 @@
 import argparse
 import logging
 import sys
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
 import toml
-import yfinance as yf
 
-# --- Streamlit をモックして非 UI 環境で動作させる (batch_runner.py と同一手法) ---
-_mock_st = MagicMock()
-
-
-def _passthrough_cache(func=None, **kwargs):
-    if func is not None:
-        return func
-    return lambda f: f
-
-
-_mock_st.cache_data = _passthrough_cache
-sys.modules["streamlit"] = _mock_st
-
-from backtester import calculate_indicators_and_signals, resolve_ticker_class  # noqa: E402
-import signal_tracker  # noqa: E402
-import swing  # noqa: E402
+import signal_tracker
+import swing
+from backtester import calculate_indicators_and_signals, resolve_ticker_class
+from data_loader import DataFetchError, fetch_ohlcv, us_eastern_today
 
 logger = logging.getLogger(__name__)
 
@@ -71,17 +57,13 @@ PARAMS = dict(swing.SIGNAL_PARAMS)
 
 
 def fetch(ticker: str, start: str, end: str) -> pd.DataFrame | None:
-    """yfinance から日足を取得する (batch_runner.load_data と同一の正規化)"""
+    """data_loader.fetch_ohlcv を呼ぶ (本番バッチと同じ取得経路)。失敗時は None。
+
+    end は当日を含み、米国東部時間で未確定の当日バーは除外される。
+    """
     try:
-        data = yf.download(ticker, start=start, end=end, auto_adjust=True, progress=False)
-        if data is None or data.empty:
-            return None
-        if isinstance(data.columns, pd.MultiIndex):
-            data.columns = data.columns.get_level_values(0)
-        data.columns = [str(col).lower() for col in data.columns]
-        data.dropna(inplace=True)
-        return data if not data.empty else None
-    except Exception as e:
+        return fetch_ohlcv(ticker, start, end)
+    except DataFetchError as e:
         logger.warning(f"  {ticker}: 取得失敗 ({e})")
         return None
 
@@ -135,7 +117,7 @@ def run(years: int, results_dir: Path) -> Path | None:
     batch_cfg = config.get("batch", {})
     tickers = batch_cfg.get("tickers", config.get("tickers", {}).get("default_tickers", []))
 
-    end_date = datetime.now().date()
+    end_date = us_eastern_today()
     # 助走期間ぶん余分に取得する (暦日換算で約1.5倍)
     start_date = end_date - timedelta(days=int(years * 365 + WARMUP_TRADING_DAYS * 1.5))
 

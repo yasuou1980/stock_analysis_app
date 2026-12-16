@@ -4,9 +4,13 @@
 Streamlit 用の `load_data` は、それを `@st.cache_data` でラップしただけの薄いラッパー。
 streamlit は `load_data` を初めて呼んだときに遅延 import する。
 """
+import functools
 import logging
+import queue
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -17,7 +21,10 @@ logger = logging.getLogger(__name__)
 
 _MAX_RETRIES = 3
 _RETRY_WAIT_SEC = 2
+# yf.download 1回の実行時間の上限 (実行開始から。順番待ちは含まない)
 _DOWNLOAD_TIMEOUT_SEC = 120
+# fetch_ohlcv 1回全体の上限 (順番待ち・リトライ・再試行前の待機をすべて含む)
+_FETCH_DEADLINE_SEC = 180
 
 # 米国市場の「確定足」判定に使うタイムゾーンと時刻。
 # 引け (16:00 ET) の直後は Yahoo 側の日足が確定していないことがあるため、15 分の余裕を見る。
@@ -31,7 +38,82 @@ _BAR_FINALIZED_HOUR, _BAR_FINALIZED_MINUTE = 16, 15
 # スクリプトを実行するため、yf.download を直接呼ぶと2回目以降の操作
 # (銘柄切替等) でクラッシュする。すべてのダウンロードをこの専用スレッド
 # 1本に閉じ込めることで、yfinance を常に同一スレッドから使う。
-_YF_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yf-download")
+#
+# 例外はハングしたとき。実行中のスレッドは外から止められないので、見捨てて新しい
+# スレッドに差し替える (そうしないと後続の銘柄がすべて失敗する)。見捨てたスレッドが
+# 応答を受け取るまでの間は yfinance の呼び出しが2つ並ぶため、共有状態は
+# `_discard_yfinance_state` で切り離す。
+def _discard_yfinance_state():
+    """yfinance がプロセス全体で共有する YfData (セッション・cookie・ロック) を手放す。
+
+    YfData はシングルトンで、download のたびに中のセッションが差し替わる。そのままだと
+    見捨てたスレッドが新スレッドのセッションを使ったり、握ったままのロックで新スレッドが
+    止まったりする。登録を外すと次の呼び出しは新しいインスタンスを作り、
+    見捨てたスレッドは古いインスタンスを持ち続ける。
+    """
+    try:
+        from yfinance.data import SingletonMeta, YfData
+        SingletonMeta._instances.pop(YfData, None)
+    except Exception as e:  # 非公開 API なので yfinance の更新で変わりうる
+        logger.warning(f"Could not reset yfinance shared state: {e}")
+
+
+class _DownloadWorker:
+    """ジョブを1本の daemon スレッドで順に実行する。ハングしたスレッドは差し替えられる。
+
+    ThreadPoolExecutor を使わないのは、そのスレッドがインタプリタ終了時に join され、
+    ハングしたダウンロードがあるとプロセスが終われなくなるため。
+    """
+
+    def __init__(self):
+        self._queue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread = None  # 現役のスレッド
+        self._running = None  # 現役のスレッドが実行中の Future
+
+    def submit(self, fn) -> tuple[Future, threading.Event]:
+        """fn をキューに積み、(結果の Future, 実行開始を知らせる Event) を返す。"""
+        future, started = Future(), threading.Event()
+        with self._lock:
+            self._queue.put((future, started, fn))
+            if self._thread is None:
+                self._start_thread()
+        return future, started
+
+    def abandon(self, future: Future):
+        """future を実行中のスレッドを見捨て、未開始のジョブは新しいスレッドに引き継ぐ。"""
+        with self._lock:
+            if self._running is not future or future.done():
+                return
+            logger.warning("Abandoning a hung yfinance worker thread")
+            _discard_yfinance_state()
+            self._running = None
+            self._start_thread()
+
+    def _start_thread(self):
+        self._thread = threading.Thread(target=self._run, name="yf-download", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        me = threading.current_thread()
+        while True:
+            future, started, fn = self._queue.get()
+            with self._lock:
+                if not future.set_running_or_notify_cancel():
+                    continue  # 待っている間に呼び出し元が諦めた
+                self._running = future
+            started.set()
+            try:
+                future.set_result(fn())
+            except BaseException as e:
+                future.set_exception(e)
+            with self._lock:
+                if self._thread is not me:
+                    return  # 見捨てられた後は次のジョブを取らずに終了
+                self._running = None
+
+
+_YF_EXECUTOR = _DownloadWorker()
 
 
 class DataFetchError(Exception):
@@ -83,12 +165,24 @@ def drop_unfinished_bar(data: pd.DataFrame, now: datetime | None = None,
     return data if all(keep) else data[keep]
 
 
-def _download_in_worker(ticker, start, end):
-    future = _YF_EXECUTOR.submit(
+def _download_in_worker(ticker, start, end, deadline):
+    """専用スレッドで yf.download を実行する。deadline は time.monotonic() 基準。"""
+    future, started = _YF_EXECUTOR.submit(functools.partial(
         yf.download, ticker, start=start, end=end,
         auto_adjust=True, progress=False, threads=False,
-    )
-    return future.result(timeout=_DOWNLOAD_TIMEOUT_SEC)
+    ))
+    # 順番待ちのまま時間切れなら取り消す (後から実行させない)。
+    # cancel() が False なら、ちょうど実行が始まったところ
+    if not started.wait(max(0, deadline - time.monotonic())) and future.cancel():
+        raise TimeoutError(f"Timed out waiting for the download worker ({ticker})")
+    timeout = max(0, min(_DOWNLOAD_TIMEOUT_SEC, deadline - time.monotonic()))
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        if future.done():  # 直後に完了した / ダウンロード自体が TimeoutError を送出した
+            return future.result()
+        _YF_EXECUTOR.abandon(future)
+        raise TimeoutError(f"Download of {ticker} timed out after {timeout:.0f}s") from None
 
 
 def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
@@ -103,8 +197,8 @@ def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
     開始時点の判定のまま)。呼び出し側がキャッシュキーに使った日付をそのまま渡したいときは
     finalized_through で指定する。now はテスト用の現在時刻の注入。
 
-    列名は小文字に正規化し NaN 行は落とす。リトライしても取得できなければ
-    DataFetchError を送出する。
+    列名は小文字に正規化し NaN 行は落とす。リトライしても取得できないか、
+    全体で `_FETCH_DEADLINE_SEC` 秒を超えたら DataFetchError を送出する。
     """
     start_d, end_d = _to_date(start), _to_date(end)
     cutoff = _to_date(finalized_through) if finalized_through is not None else finalized_through_date(now)
@@ -112,10 +206,18 @@ def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
     yf_start = start_d.isoformat()
     yf_end = (end_d + timedelta(days=1)).isoformat()
 
+    deadline = time.monotonic() + _FETCH_DEADLINE_SEC
     last_error = None
     for attempt in range(_MAX_RETRIES):
+        if attempt:
+            # レート制限や一時的な障害の可能性があるため、間隔を空けて再試行
+            wait = _RETRY_WAIT_SEC * attempt
+            if time.monotonic() + wait >= deadline:
+                break
+            time.sleep(wait)
+
         try:
-            data = _download_in_worker(ticker, yf_start, yf_end)
+            data = _download_in_worker(ticker, yf_start, yf_end, deadline)
         except Exception as e:
             last_error = e
             data = None
@@ -129,10 +231,6 @@ def fetch_ohlcv(ticker, start, end, *, exclude_unfinished: bool = True,
                 data = drop_unfinished_bar(data, finalized_through=cutoff)
             if not data.empty:
                 return data
-
-        # レート制限や一時的な障害の可能性があるため、間隔を空けて再試行
-        if attempt < _MAX_RETRIES - 1:
-            time.sleep(_RETRY_WAIT_SEC * (attempt + 1))
 
     raise DataFetchError(
         f"No data returned for {ticker} ({start_d} - {end_d})"

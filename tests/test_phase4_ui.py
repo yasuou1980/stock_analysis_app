@@ -622,3 +622,23 @@ def test_other_presets_still_auto_optimize():
             assert at.session_state["params"]["short_window"] == 45
     finally:
         st.cache_data.clear()
+
+
+def test_full_app_unsupported_strategy_keeps_detail_view():
+    """app.py 全体: 未対応戦略で「最適化を実行」を押しても、警告だけ出して分析画面は消えない"""
+    import data_loader
+
+    app_path = str(Path(__file__).resolve().parents[1] / "app.py")
+    st.cache_data.clear()
+    try:
+        with patch.object(data_loader, "fetch_ohlcv", lambda *a, **k: price_frame(seed=4, n=760)):
+            at = AppTest.from_file(app_path, default_timeout=120).run()
+            assert not at.exception
+            at = next(s for s in at.selectbox if s.label == "戦略タイプ").set_value("押し目候補").run()
+            assert not at.exception
+            at = click(at, "最適化を実行")
+            assert not at.exception
+            assert "この戦略はパラメータ自動最適化に対応していません。" in [w.value for w in at.warning]
+            assert any("プロフェッショナル株式戦略分析" in t.value for t in at.title)
+    finally:
+        st.cache_data.clear()

@@ -227,9 +227,11 @@ OPTIMIZABLE_STRATEGIES = ("トレンドフォロー", "逆張り")
 
 
 def run_optimization(ticker, start_date, end_date, preset_choice, strategy_type):
+    """最適化を実行して結果を表示する。未対応戦略なら警告だけ出して False を返す
+    (呼び出し側はそのまま通常の分析画面を描画してよい)。それ以外は True。"""
     if strategy_type not in OPTIMIZABLE_STRATEGIES:
         st.warning("この戦略はパラメータ自動最適化に対応していません。")
-        return
+        return False
 
     st.subheader(f"⚙️ {strategy_type}戦略の2段階最適化を実行中...")
 
@@ -252,7 +254,7 @@ def run_optimization(ticker, start_date, end_date, preset_choice, strategy_type)
 
     # 旧方式との比較表示
     old_total = 19683 if strategy_type == "トレンドフォロー" else 864
-    reduction_pct = 100 - (100 * total_est // old_total)
+    reduction_pct = f"{100 * (1 - total_est / old_total):.1f}"  # 26/19683 を「100%削減」と丸めない
 
     st.write(f"**Phase 1**: {len(phase1_combos)}通りの粗い探索 → **Phase 2**: 最良付近の精密探索（最大{phase2_est}通り）")
     st.write(f"合計: 約**{total_est}通り**（従来{old_total:,}通りから **{reduction_pct}%削減**）")

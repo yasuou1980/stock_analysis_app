@@ -228,7 +228,8 @@ OPTIMIZABLE_STRATEGIES = ("トレンドフォロー", "逆張り")
 
 def run_optimization(ticker, start_date, end_date, preset_choice, strategy_type):
     """最適化を実行して結果を表示する。未対応戦略なら警告だけ出して False を返す
-    (呼び出し側はそのまま通常の分析画面を描画してよい)。それ以外は True。"""
+    (呼び出し側はそのまま通常の分析画面を描画してよい)。それ以外は None
+    (取得失敗を含む。呼び出し側は `is not False` で判定して st.stop() する)。"""
     if strategy_type not in OPTIMIZABLE_STRATEGIES:
         st.warning("この戦略はパラメータ自動最適化に対応していません。")
         return False

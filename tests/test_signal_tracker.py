@@ -430,12 +430,15 @@ def test_group_base_rates_and_edge_in_bull_market_with_inverse_decay():
     buy_row = summary[summary["signal"] == "BUY"].iloc[0]
     sell_row = summary[summary["signal"] == "SELL"].iloc[0]
 
-    # BUY は BUY許可群 (上昇率 100%) がベースになるため、全勝でもエッジは 0pt (全体ベース 66.7% で水増しされない)
+    # BUY (PLAIN1=plain) は自クラス (plain、上昇率 100%) の同日基準と比較されるため、
+    # long_lev 混在の "buy" 群ではなく plain 基準に一致し、エッジは 0pt になる
     assert buy_row["base_win_rate"] == 100.0
-    assert np.isclose(buy_row["base_avg_pct"], rates[10]["buy"]["avg_pct"])
+    assert np.isclose(buy_row["base_avg_pct"], rates[10]["by_class"]["plain"]["avg_pct"])
     assert np.isclose(buy_row["edge_win_rate"], 0.0)
+    assert np.isclose(buy_row["edge_avg_pct"], 0.0)
 
-    # SELL は SELL許可群 (上昇率 0% → 反転で下落率 100%) がベースになるため、減価だけの勝ちでエッジが水増しされない
+    # SELL (INV1=inverse_lev) は自クラス (inverse_lev、下落率 100%) の同日基準と比較され、
+    # 減価だけの勝ちでエッジが水増しされない
     assert sell_row["base_win_rate"] == 100.0
     assert np.isclose(sell_row["base_avg_pct"], -rates[10]["sell"]["avg_pct"])
     assert np.isclose(sell_row["edge_win_rate"], 0.0)
@@ -882,3 +885,245 @@ def test_load_ticker_class_config_uses_toml_without_tomllib(tmp_path):
     )
     mapping = signal_tracker._load_ticker_class_config(cfg)
     assert mapping == {"SOXS": "inverse_lev", "SQQQ": "inverse_lev", "SOXL": "long_lev"}
+
+
+# ---------------------------------------------------------------------------
+# Follow-up C: onset 商品クラス×同日付ベースレートと全銘柄基準の併記
+# ---------------------------------------------------------------------------
+def test_pre_gate_plain_sell_evaluated_against_plain_base_not_inverse():
+    """ゲート導入前 (ticker_class=NaN) の plain SELL が inverse 群ではなく plain 基準で評価される"""
+    dates = pd.bdate_range("2026-05-01", periods=10)
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        # plain 2 銘柄: NVDA は 5 日で -10% 下落 (SELL 正解)、AAPL は 5 日で +20% 上昇
+        # → plain クラスの 5d 単純保有平均 = +5% (SELL 反転で -5%), 下落率 = 50%
+        nvda_px = 100.0 if i < 5 else 90.0
+        aapl_px = 100.0 if i < 5 else 120.0
+        # inverse_lev (SOXS): 5 日で -40% 急落 (SELL 反転で +40%, 下落率 100%)
+        soxs_px = 100.0 if i < 5 else 60.0
+        # long_lev (SOXL): 5 日で +30% 急騰 (BUY クラス一致の検証用)
+        soxl_px = 100.0 if i < 5 else 130.0
+        rows.extend([
+            {
+                "signal_date": ds, "ticker": "NVDA", "strategy": "トレンドフォロー",
+                "signal": "SELL" if i == 0 else "HOLD",
+                "close": nvda_px, "ticker_class": np.nan,  # ゲート前: config から plain 解決
+            },
+            {
+                "signal_date": ds, "ticker": "AAPL", "strategy": "トレンドフォロー",
+                "signal": "HOLD",
+                "close": aapl_px, "ticker_class": np.nan,
+            },
+            {
+                "signal_date": ds, "ticker": "SOXS", "strategy": "トレンドフォロー",
+                "signal": "HOLD",
+                "close": soxs_px, "ticker_class": np.nan,  # config から inverse_lev 解決
+            },
+            {
+                "signal_date": ds, "ticker": "SOXL", "strategy": "トレンドフォロー",
+                "signal": "BUY" if i == 0 else "HOLD",
+                "close": soxl_px, "ticker_class": np.nan,  # config から long_lev 解決
+            },
+        ])
+
+    hist = pd.DataFrame(rows)
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(5,))
+    sell_onset = onsets[onsets["signal"] == "SELL"].iloc[0]
+    buy_onset = onsets[onsets["signal"] == "BUY"].iloc[0]
+
+    assert sell_onset["resolved_ticker_class"] == "plain"
+    # plain 基準: 平均 (+20% - 10%)/2 = +5% → SELL 符号反転で -5%、下落率 = 50%
+    assert np.isclose(sell_onset["base_fwd_5d"], -0.05)
+    assert np.isclose(sell_onset["base_win_5d"], 0.5)
+    # 全銘柄 (4 銘柄) 基準: 平均 (-10% +20% -40% +30%)/4 = 0%、下落率 = 2/4 = 50%
+    assert np.isclose(sell_onset["base_all_fwd_5d"], 0.0)
+    assert np.isclose(sell_onset["base_all_win_5d"], 0.5)
+
+    # long_lev BUY は plain ではなく long_lev 基準 (+30%, 上昇率 100%) を使う
+    assert buy_onset["resolved_ticker_class"] == "long_lev"
+    assert np.isclose(buy_onset["base_fwd_5d"], 0.30)
+    assert np.isclose(buy_onset["base_win_5d"], 1.0)
+
+    summary = signal_tracker.summarize(onsets, horizons=(5,), base_rates=signal_tracker.compute_base_rates(hist, (5,)))
+    s_row = summary[summary["signal"] == "SELL"].iloc[0]
+    b_row = summary[summary["signal"] == "BUY"].iloc[0]
+
+    # NVDA SELL: fwd = +10%, plain base = -5% → 平均エッジ +15pt, 勝率エッジ 100% - 50% = +50pt
+    assert np.isclose(s_row["base_win_rate"], 50.0)
+    assert np.isclose(s_row["edge_win_rate"], 50.0)
+    assert np.isclose(s_row["base_avg_pct"], -5.0)
+    assert np.isclose(s_row["edge_avg_pct"], 15.0)
+    assert s_row["edge_n"] == 1
+    assert s_row["edge_excluded_n"] == 0
+    # 全銘柄基準 (併記): fwd = +10%, all base = 0% → 平均エッジ +10pt
+    assert np.isclose(s_row["all_base_win_rate"], 50.0)
+    assert np.isclose(s_row["all_edge_win_rate"], 50.0)
+    assert np.isclose(s_row["all_edge_avg_pct"], 10.0)
+
+    # SOXL BUY: 自クラス (long_lev) 基準なのでエッジ 0pt、全銘柄基準 (0%, 上昇率 50%) では +50pt / +30pt
+    assert np.isclose(b_row["edge_win_rate"], 0.0)
+    assert np.isclose(b_row["edge_avg_pct"], 0.0)
+    assert np.isclose(b_row["all_edge_win_rate"], 50.0)
+    assert np.isclose(b_row["all_edge_avg_pct"], 30.0)
+
+
+def test_per_date_base_differs_between_bull_and_bear_onset_dates():
+    """上昇日と下落日の onset でそれぞれ異なる日付別基準が使われ、エッジが日次差分の平均になる"""
+    # 16 営業日:
+    # - day 0 → day 5 (上昇局面): P1 +20%, P2 +10% → plain 平均 +15%, 上昇率 100%, 下落率 0%
+    # - day 6 → day 11 (下落局面): P1 -5%, P2 -15% → plain 平均 -10%, 上昇率 0%, 下落率 100%
+    dates = pd.bdate_range("2026-01-01", periods=16)
+    p1_closes = [100.0] * 5 + [120.0] + [100.0] * 5 + [95.0] + [95.0] * 4
+    p2_closes = [100.0] * 5 + [110.0] + [100.0] * 5 + [85.0] + [85.0] * 4
+
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        rows.append({
+            "signal_date": ds, "ticker": "P1", "strategy": "トレンドフォロー",
+            "signal": "BUY" if i in (0, 6) else "HOLD",
+            "close": p1_closes[i], "ticker_class": "plain",
+        })
+        rows.append({
+            "signal_date": ds, "ticker": "P2", "strategy": "トレンドフォロー",
+            "signal": "SELL" if i in (0, 6) else "HOLD",
+            "close": p2_closes[i], "ticker_class": "plain",
+        })
+
+    hist = pd.DataFrame(rows)
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(5,))
+
+    buy_onsets = onsets[onsets["signal"] == "BUY"].sort_values("signal_date")
+    # 上昇日 (day 0) と下落日 (day 6) で基準が異なる
+    assert np.isclose(buy_onsets.iloc[0]["base_fwd_5d"], 0.15)
+    assert np.isclose(buy_onsets.iloc[0]["base_win_5d"], 1.0)
+    assert np.isclose(buy_onsets.iloc[1]["base_fwd_5d"], -0.10)
+    assert np.isclose(buy_onsets.iloc[1]["base_win_5d"], 0.0)
+
+    sell_onsets = onsets[onsets["signal"] == "SELL"].sort_values("signal_date")
+    assert np.isclose(sell_onsets.iloc[0]["base_fwd_5d"], -0.15)
+    assert np.isclose(sell_onsets.iloc[0]["base_win_5d"], 0.0)
+    assert np.isclose(sell_onsets.iloc[1]["base_fwd_5d"], 0.10)
+    assert np.isclose(sell_onsets.iloc[1]["base_win_5d"], 1.0)
+
+    summary = signal_tracker.summarize(onsets, horizons=(5,))
+    buy_row = summary[summary["signal"] == "BUY"].iloc[0]
+    sell_row = summary[summary["signal"] == "SELL"].iloc[0]
+
+    # BUY: day0 (+20% - 15% = +5pt), day6 (-5% - (-10%) = +5pt) → 平均エッジ +5.0pt
+    #      勝率 50% (1/2) - 平均基準勝率 50% ((100%+0%)/2) = 0.0pt
+    assert buy_row["n"] == 2
+    assert buy_row["edge_n"] == 2
+    assert buy_row["edge_excluded_n"] == 0
+    assert np.isclose(buy_row["base_win_rate"], 50.0)
+    assert np.isclose(buy_row["edge_win_rate"], 0.0)
+    assert np.isclose(buy_row["edge_avg_pct"], 5.0)
+
+    # SELL: day0 (-10% - (-15%) = +5pt), day6 (+15% - 10% = +5pt) → 平均エッジ +5.0pt
+    #       勝率 50% (1/2) - 平均基準勝率 50% ((0%+100%)/2) = 0.0pt
+    assert sell_row["n"] == 2
+    assert np.isclose(sell_row["base_win_rate"], 50.0)
+    assert np.isclose(sell_row["edge_win_rate"], 0.0)
+    assert np.isclose(sell_row["edge_avg_pct"], 5.0)
+
+
+def test_missing_class_date_base_excluded_from_edge_with_count():
+    """同日付・同クラスの基準が欠ける onset はエッジ計算から除外され、除外件数が記録される"""
+    # 1) summarize での明示的な基準欠損 (3 件中 1 件欠損 + 全件欠損)
+    partial = pd.DataFrame({
+        "strategy": ["トレンドフォロー"] * 3,
+        "signal": ["BUY"] * 3,
+        "fwd_5d": [0.10, -0.04, 0.20],         # 3 件勝率 = 66.7%、基準あり 2 件の勝率 = 50.0%
+        "base_fwd_5d": [0.02, -0.06, np.nan],  # 基準あり 2 件の平均 = -2.0%, 差分 = (+8%, +2%) → +5.0pt
+        "base_win_5d": [0.50, 0.20, np.nan],   # 基準あり 2 件の平均基準勝率 = 35.0%
+    })
+    out = signal_tracker.summarize(partial, horizons=(5,))
+    r = out.iloc[0]
+    assert r["n"] == 3
+    assert np.isclose(r["win_rate"], 100.0 * (2 / 3))
+    assert r["edge_n"] == 2
+    assert r["edge_excluded_n"] == 1
+    # 除外された 3 件目は勝率エッジ・平均エッジの両方から除外される (50% - 35% = +15pt)
+    assert np.isclose(r["base_win_rate"], 35.0)
+    assert np.isclose(r["edge_win_rate"], 15.0)
+    assert np.isclose(r["base_avg_pct"], -2.0)
+    assert np.isclose(r["edge_avg_pct"], 5.0)
+
+    all_missing = pd.DataFrame({
+        "strategy": ["トレンドフォロー"] * 2,
+        "signal": ["SELL"] * 2,
+        "fwd_5d": [0.05, -0.02],
+        "base_fwd_5d": [np.nan, np.nan],
+        "base_win_5d": [np.nan, np.nan],
+    })
+    out_none = signal_tracker.summarize(all_missing, horizons=(5,))
+    rn = out_none.iloc[0]
+    assert rn["n"] == 2
+    assert rn["edge_n"] == 0
+    assert rn["edge_excluded_n"] == 2
+    assert np.isnan(rn["base_win_rate"])
+    assert np.isnan(rn["base_avg_pct"])
+    assert np.isnan(rn["edge_win_rate"])
+    assert np.isnan(rn["edge_avg_pct"])
+
+    # 2) パネル欠損によって自然に基準が欠けるケース (compute_onset_performance → summarize)
+    # SOLO (long_lev 単独銘柄) は day 5 の行が欠損しているが day 6 以降がある →
+    # day 0 の fwd_5d は dropna 系列で計算される一方、パネル上の 5 営業日後 (day 5) の long_lev 基準は NaN。
+    # day 6 の onset は day 11 まで欠損がないため基準あり (自クラス単独なのでエッジ 0pt)。
+    dates = pd.bdate_range("2026-01-01", periods=13)
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        rows.append({
+            "signal_date": ds, "ticker": "PLAIN1", "strategy": "トレンドフォロー",
+            "signal": "HOLD", "close": 100.0 + i, "ticker_class": "plain",
+        })
+        if i != 5:
+            rows.append({
+                "signal_date": ds, "ticker": "SOLO", "strategy": "トレンドフォロー",
+                "signal": "BUY" if i in (0, 6) else "HOLD",
+                "close": 100.0 + 2 * i, "ticker_class": "long_lev",
+            })
+    hist = pd.DataFrame(rows)
+    onsets = signal_tracker.compute_onset_performance(hist, horizons=(5,))
+    assert len(onsets) == 2
+    assert onsets["fwd_5d"].notna().all()
+    assert pd.isna(onsets.sort_values("signal_date").iloc[0]["base_fwd_5d"])
+    assert pd.notna(onsets.sort_values("signal_date").iloc[1]["base_fwd_5d"])
+
+    nat_summary = signal_tracker.summarize(onsets, horizons=(5,))
+    ns = nat_summary.iloc[0]
+    assert ns["n"] == 2
+    assert ns["edge_n"] == 1
+    assert ns["edge_excluded_n"] == 1
+    assert np.isclose(ns["edge_win_rate"], 0.0)
+    assert np.isclose(ns["edge_avg_pct"], 0.0)
+
+
+def test_write_report_shows_all30_reference_and_excluded_note(tmp_path, monkeypatch):
+    """write_report に全30基準列と基準欠損除外件数の注記が出力される"""
+    dates = pd.bdate_range("2026-05-01", periods=14)
+    rows = []
+    for i, d in enumerate(dates):
+        ds = d.strftime("%Y-%m-%d")
+        rows.append(_batch_row(
+            signal_date=ds, ticker="NVDA", composite_signal="HOLD",
+            close=100.0 + i, ticker_class="plain",
+        ))
+        if i != 5:
+            rows.append(_batch_row(
+                signal_date=ds, ticker="SOXL", composite_signal="BUY" if i in (0, 2) else "HOLD",
+                close=100.0 + 2 * i, ticker_class="long_lev",
+            ))
+    signal_tracker.ingest(rows, tmp_path)
+    monkeypatch.setattr(
+        signal_tracker,
+        "fetch_split_events",
+        lambda tickers, start=None, end=None: {t: {} for t in tickers},
+    )
+
+    path = signal_tracker.write_report(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    assert "全30基準" in text
+    assert "基準欠損除外:1件" in text

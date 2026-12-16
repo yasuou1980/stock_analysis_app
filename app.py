@@ -49,8 +49,9 @@ def render_detail(config, swing_settings, ticker, start_date, end_date, params, 
     # --- 個別ティッカーの詳細分析 ---
     if run_optimization_clicked:
         from optimizer_ui import run_optimization
-        run_optimization(ticker, start_date, end_date, st.session_state.preset_choice, strategy_type)
-        st.stop()
+        # 未対応戦略では警告だけ出し、分析画面はそのまま描画する
+        if run_optimization(ticker, start_date, end_date, st.session_state.preset_choice, strategy_type) is not False:
+            st.stop()
 
     st.title(f"🏆 プロフェッショナル株式戦略分析: {ticker}")
 

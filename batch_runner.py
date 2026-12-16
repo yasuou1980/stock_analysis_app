@@ -35,7 +35,7 @@ SCRIPT_DIR = Path(__file__).parent
 STRATEGIES = ["トレンドフォロー", "逆張り", "押し目候補"]
 RESULTS_DIR_DEFAULT = SCRIPT_DIR / "results"
 # テキストレポートが参照する列 (rows が空でも DataFrame に必ず存在させる)
-REPORT_COLUMNS = ["strategy", "composite_signal", "ticker", "close", "rsi", "deviation"]
+REPORT_COLUMNS = ["strategy", "composite_signal", "ticker", "close", "rsi", "deviation", "signal_date"]
 
 # ---------------------------------------------------------------------------
 # ロギング設定 (ファイル + 標準出力)
@@ -124,9 +124,9 @@ def build_signal_rows(data: pd.DataFrame, ticker: str, strategy: str, ticker_cla
 # ---------------------------------------------------------------------------
 # DB 保存
 # ---------------------------------------------------------------------------
-def ensure_table(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS signals (
+def _create_signals_table(conn: sqlite3.Connection, table: str) -> None:
+    conn.execute(f"""
+        CREATE TABLE {table} (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             run_date      TEXT NOT NULL,
             ticker        TEXT NOT NULL,
@@ -141,21 +141,48 @@ def ensure_table(conn: sqlite3.Connection) -> None:
             ret_5d        REAL,
             ticker_class  TEXT,
             raw_signal    TEXT,
-            UNIQUE(run_date, ticker, strategy)
+            UNIQUE(signal_date, ticker, strategy)
         )
     """)
-    # 既存 DB へのカラム追加 (無ければ足す)
-    existing = {r[1] for r in conn.execute("PRAGMA table_info(signals)")}
-    for col, coltype in [("score", "REAL"), ("adx", "REAL"),
-                         ("ret_5d", "REAL"), ("ticker_class", "TEXT"),
-                         ("raw_signal", "TEXT")]:
-        if col not in existing:
-            conn.execute(f"ALTER TABLE signals ADD COLUMN {col} {coltype}")
-    conn.commit()
+
+
+def ensure_table(conn: sqlite3.Connection) -> None:
+    with conn:
+        # スキーマ確認から差し替えまでを一括でコミットし、並行起動時も移行を直列化する。
+        conn.execute("BEGIN IMMEDIATE")
+        existing = [r[1] for r in conn.execute("PRAGMA table_info(signals)")]
+        if not existing:
+            _create_signals_table(conn, "signals")
+            return
+
+        legacy_key = any(
+            tuple(r[0] for r in conn.execute(
+                "SELECT name FROM pragma_index_info(?) ORDER BY seqno", (index_name,)
+            )) == ("run_date", "ticker", "strategy")
+            for _, index_name, unique, *_ in conn.execute("PRAGMA index_list(signals)")
+            if unique
+        )
+        if legacy_key:
+            _create_signals_table(conn, "signals_new")
+            columns = ", ".join('"' + col.replace('"', '""') + '"' for col in existing)
+            # 同じデータ日の旧行が複数あれば、一番新しい実行の値を残す。
+            conn.execute(f"""
+                INSERT OR REPLACE INTO signals_new ({columns})
+                SELECT {columns} FROM signals ORDER BY run_date, id
+            """)
+            conn.execute("DROP TABLE signals")
+            conn.execute("ALTER TABLE signals_new RENAME TO signals")
+            return
+
+        for col, coltype in [("score", "REAL"), ("adx", "REAL"),
+                             ("ret_5d", "REAL"), ("ticker_class", "TEXT"),
+                             ("raw_signal", "TEXT")]:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE signals ADD COLUMN {col} {coltype}")
 
 
 def save_to_db(db_path: Path, rows: list[dict]) -> None:
-    if not rows:
+    if not rows and not db_path.exists():
         return
     with sqlite3.connect(db_path) as conn:
         ensure_table(conn)
@@ -167,7 +194,6 @@ def save_to_db(db_path: Path, rows: list[dict]) -> None:
                 (:run_date, :ticker, :signal_date, :strategy, :close, :composite_signal, :rsi, :deviation,
                  :score, :adx, :ret_5d, :ticker_class, :raw_signal)
         """, rows)
-        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -182,12 +208,14 @@ def save_to_text(results_dir: Path, run_date: str, rows: list[dict], errors: lis
     text_path = results_dir / f"signals_{run_date}.txt"
     # rows が空 (全銘柄取得失敗) でも列アクセスで KeyError にならないよう列を明示する
     df = pd.DataFrame(rows, columns=REPORT_COLUMNS)
+    signal_dates = sorted(df["signal_date"].dropna().unique())
 
     SIGNAL_LABEL = {"BUY": "🟢 BUY ", "SELL": "🔴 SELL", "HOLD": "⚪ HOLD"}
 
     lines: list[str] = []
     lines.append(f"{'=' * 60}")
     lines.append(f"  株式シグナルレポート  {run_date}")
+    lines.append(f"  データ日付 (signal_date): {', '.join(signal_dates) or 'N/A'}")
     lines.append(f"{'=' * 60}")
 
     for strategy in STRATEGIES:
@@ -195,16 +223,17 @@ def save_to_text(results_dir: Path, run_date: str, rows: list[dict], errors: lis
         lines.append(f"\n【{strategy}】")
         if strategy == "押し目候補":
             lines.append("  ※参考・未検証: 設計後の未知期間で不利な結果。売買の判断には使わない (docs 2026-11-11)")
-        lines.append(f"  {'銘柄':<8} {'シグナル':<10} {'終値':>10}  {'RSI':>6}  {'乖離率':>8}")
-        lines.append(f"  {'-' * 50}")
+        lines.append(f"  {'銘柄':<8} {'シグナル':<10} {'終値':>10}  {'RSI':>6}  {'乖離率':>8}  データ日付")
+        lines.append(f"  {'-' * 62}")
 
         # BUY → SELL → HOLD の順に表示
         for sig_key in ["BUY", "SELL", "HOLD"]:
             for _, r in sub[sub["composite_signal"] == sig_key].iterrows():
                 label = SIGNAL_LABEL.get(sig_key, sig_key)
                 dev = f"{r['deviation']:+.2f}%" if not np.isnan(r["deviation"]) else "   N/A"
+                date_suffix = f"  {r['signal_date']}" if pd.notna(r["signal_date"]) else ""
                 lines.append(
-                    f"  {r['ticker']:<8} {label:<10} {r['close']:>10.2f}  {r['rsi']:>6.1f}  {dev:>8}"
+                    f"  {r['ticker']:<8} {label:<10} {r['close']:>10.2f}  {r['rsi']:>6.1f}  {dev:>8}{date_suffix}"
                 )
 
     if extra_lines:
